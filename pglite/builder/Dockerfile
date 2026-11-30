@@ -23,9 +23,13 @@ WORKDIR /src
 
 # ENV EMCC_COMMON_FLAGS="-fPIC -sWASM_BIGINT -sMIN_SAFARI_VERSION=150000 -O2 -m32 -D_FILE_OFFSET_BITS=64 -sSUPPORT_LONGJMP=emscripten -mno-bulk-memory -mnontrapping-fptoint -mno-reference-types -mno-sign-ext -mno-extended-const -mno-atomics -mno-tail-call -mno-multivalue -mno-relaxed-simd -mno-simd128 -mno-multimemory -mno-exception-handling -Wno-unused-command-line-argument -Wno-unreachable-code-fallthrough -Wno-unused-function -Wno-invalid-noreturn -Wno-declaration-after-statement -Wno-invalid-noreturn"
 ENV EMCC_COMMON_FLAGS="-O2 -fPIC -sWASM_BIGINT"
+# build every library with thread support (atomics + bulk-memory), so they can be linked into a -pthread (shared memory) pglite.
+# EMCC_CFLAGS is appended by emcc/em++ to every invocation, so this also covers the cmake/make based builds that do not use EMCC_COMMON_FLAGS.
+# The native (non-emcc) builds below are not affected.
+ENV EMCC_CFLAGS="-pthread"
 
 WORKDIR /src
-RUN curl -L https://www.zlib.net/zlib-1.3.2.tar.gz | tar -xz
+RUN curl -L https://www.zlib.net/fossils/zlib-1.3.2.tar.gz | tar -xz
 WORKDIR /src/zlib-1.3.2
 RUN CFLAGS="${EMCC_COMMON_FLAGS}" CXXFLAGS="${EMCC_COMMON_FLAGS}" emconfigure ./configure --static --prefix=/install/libs
 RUN emmake make -j && emmake make install
