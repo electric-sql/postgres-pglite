@@ -169,6 +169,8 @@ extern bool send_ready_for_query;
 #define PGLITE_EXIT_ALIVE 99
 
 extern sigjmp_buf postgresmain_sigjmp_buf;
+sigjmp_buf pglite_sigjmp_buf;
+
 extern int pgl_sigsetjmp(sigjmp_buf env, int savesigs);
 extern int is_pglite_active;
 
@@ -4625,10 +4627,11 @@ PostgresSendReadyForQueryIfNecessary()
 			send_ready_for_query = false;
 		}
 }
+
 /*
 PostgresMainLoopOnce
 */
-void
+int
 PostgresMainLoopOnce()
 {
 		int			firstchar;
@@ -4646,6 +4649,20 @@ PostgresMainLoopOnce()
 #ifdef USE_VALGRIND
 		old_valgrind_error_count = VALGRIND_COUNT_ERRORS;
 #endif
+
+#ifdef __PGLITE__
+	// set up a return location for libpglite so it can return instead of exiting.
+	int pgliteReturnValue = sigsetjmp(pglite_sigjmp_buf, 1);
+	if (pgliteReturnValue != 0)
+	{
+		if (pgliteReturnValue == PGLITE_EXIT_ALIVE) {
+			return PGLITE_EXIT_ALIVE;
+		} else {
+			// this is not handled atm
+			exit(9999);
+		}
+	}
+#endif //__PGLITE__
 
 		/*
 		 * Release storage left over from prior query cycle, and create a new
@@ -4985,6 +5002,7 @@ PostgresMainLoopOnce()
 				 */
 				#ifdef __PGLITE__
 				if (is_pglite_active != 0) {
+					longjmp(pglite_sigjmp_buf, PGLITE_EXIT_ALIVE);
 				    exit(PGLITE_EXIT_ALIVE);
 			    }
 				else 
@@ -5010,6 +5028,8 @@ PostgresMainLoopOnce()
 						 errmsg("invalid frontend message type %d",
 								firstchar)));
 		}
+
+	return 0;
 }
 
 
@@ -5253,7 +5273,10 @@ PostgresMain(const char *dbname, const char *username)
 
 	for (;;)
 	{
-		PostgresMainLoopOnce();
+		int ret = PostgresMainLoopOnce();
+		if (ret == PGLITE_EXIT_ALIVE) {
+			return;
+		}
 	}							/* end of input-reading loop */
 }
 

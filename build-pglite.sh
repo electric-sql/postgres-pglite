@@ -87,7 +87,7 @@ PGLITE_LDFLAGS_EX="\
 -sERROR_ON_UNDEFINED_SYMBOLS=0 \
 -sEXPORTED_RUNTIME_METHODS=$EXPORTED_RUNTIME_METHODS \
 -sINVOKE_RUN=0 \
--sEXPORTED_FUNCTIONS=_main,_fgets,_fputs,_pclose,_fopen,_fclose,_fflush,___errno_location,_strerror \
+-sEXPORTED_FUNCTIONS=_main,_fgets,_fputs,_pclose,_fopen,_fclose,___errno_location,_strerror \
 $(pwd)/pglite/src/pglitec/pglitec.o \
 -lproxyfs.js \
 --post-js $(pwd)/pglite/scripts/doNotSetExitCode.js"
@@ -117,7 +117,7 @@ ac_cv_exeext=.js \
 --prefix=$INSTALL_FOLDER"
 
 # Step 1: configure the project
-if [ "$RUN_CONFIGURE" = true ]; then
+if [ "$RUN_CONFIGURE" = true ]; then 
     LDFLAGS=$PGLITE_LDFLAGS \
     LDFLAGS_SL=$PGLITE_LDFLAGS_SL \
     LDFLAGS_EX=$PGLITE_LDFLAGS_EX \

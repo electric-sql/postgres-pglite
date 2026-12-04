@@ -514,3 +514,5 @@ __ubsan_default_options(void)
 
 	return getenv("UBSAN_OPTIONS");
 }
+
+int pglite_main(int argc, char *argv[]) __attribute__((alias("main")));

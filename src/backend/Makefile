@@ -134,6 +134,9 @@ pglite-libc:
 
 endif
 
+libpglite: $(OBJS)	
+	$(CC) $(CFLAGS) $(POSTGRES_PGLITE_FLAGS) $(call expand_subsys,$^) $(LDFLAGS) $(LIBS) -shared -o $@.so
+
 ifeq ($(PORTNAME), cygwin)
 
 postgres: $(OBJS)

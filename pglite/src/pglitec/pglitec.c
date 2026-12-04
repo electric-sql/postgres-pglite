@@ -31,9 +31,12 @@
 #else
 #define EMSCRIPTEN_KEEPALIVE
 // TODO: an include for libpglite
+#include <stdbool.h> 
 #endif
 
 volatile int is_pglite_active = 0;
+
+volatile int doAbort = 1;
 
 void EMSCRIPTEN_KEEPALIVE clear_setitimer(void) {
     struct itimerval zero = {{0, 0}, {0, 0}};
@@ -47,6 +50,12 @@ int pgl_setPGliteActive(int newValue) {
         clear_setitimer();
     }
 	return current;
+}
+
+int pgl_setLibPGliteActive(int newValue) {
+    int current = doAbort;
+    doAbort = newValue;
+    return current;
 }
 
 /* ========== Top level exception handling ==========
@@ -229,6 +238,20 @@ pgl_exit(int status) {
     }
     optind = 1;
     exit(status);
+}
+
+/*
+* we override abort() to allow for return instead of exiting the app
+*/
+void EMSCRIPTEN_KEEPALIVE
+pgl_abort(int status) {
+    optind = 1;
+
+    if (doAbort) {
+        abort();
+    } else {
+        return;
+    }
 }
 
 /*
