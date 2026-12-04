@@ -503,3 +503,11 @@ int EMSCRIPTEN_KEEPALIVE pgl_poll(struct pollfd fds[], ssize_t nfds, int timeout
     // dummy
 	return nfds;
 }
+
+int pgl_getc(FILE *stream) {
+    if (stream == stdin) {
+        return EOF;
+    } else {
+        return getc(stream);
+    }
+}

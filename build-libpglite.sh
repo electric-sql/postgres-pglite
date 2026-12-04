@@ -31,6 +31,7 @@ PGLITE_CFLAGS="$PGLITE_CFLAGS \
 -Dsystem=pgl_system -Dpopen=pgl_popen -Dpclose=pgl_pclose \
 -Dgeteuid=pgl_geteuid -Dgetuid=pgl_getuid -Dgetpwuid=pgl_getpwuid \
 -Dexit=pgl_exit \
+-Dgetc=pgl_getc \
 -Dabort=pgl_abort \
 -Dmunmap=pgl_munmap \
 -Dfcntl=pgl_fcntl \

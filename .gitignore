@@ -53,3 +53,7 @@ lib*.pc
 dist
 *.defs.txt
 *.undef.txt
+
+# libpglite
+/pglite/tests/test-libpglite/pgdata
+/pglite/tests/test-libpglite/run
