@@ -1,4 +1,4 @@
-SRCS = pglitec.c pglitec_pipe.c pglitec_launch.c pglitec_heap.c
+SRCS = pglitec.c pglitec_pipe.c pglitec_launch.c pglitec_heap.c pglitec_sem.c
 OBJS = $(SRCS:.c=.o)
 LIB  = libpglitec.a
 

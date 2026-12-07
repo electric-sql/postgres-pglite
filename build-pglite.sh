@@ -10,7 +10,7 @@ emcc --clear-cache
 INSTALL_FOLDER=${INSTALL_FOLDER:-"/pglite"}
 
 # build with optimizations by default aka release
-PGLITE_CFLAGS="-m32 -sWASM_BIGINT -fpic -sENVIRONMENT=node,web,worker -sSUPPORT_LONGJMP=emscripten -Wno-declaration-after-statement -Wno-macro-redefined -Wno-unused-function -Wno-missing-prototypes -Wno-incompatible-pointer-types"
+PGLITE_CFLAGS="-sSHARED_MEMORY=1 -m32 -sWASM_BIGINT -fpic -sENVIRONMENT=node,web,worker -sSUPPORT_LONGJMP=emscripten -Wno-declaration-after-statement -Wno-macro-redefined -Wno-unused-function -Wno-missing-prototypes -Wno-incompatible-pointer-types"
 if [ "$DEBUG" = true ]
 then
     echo "pglite: building debug version."
@@ -93,6 +93,7 @@ PGLITE_LDFLAGS_EX="\
 -sEXPORTED_RUNTIME_METHODS=$EXPORTED_RUNTIME_METHODS \
 -sINVOKE_RUN=0 \
 -sEXPORTED_FUNCTIONS=_main,_fgets,_fputs,_pclose,_fopen,_fclose,_fflush,___errno_location,_strerror \
+-sSHARED_MEMORY=1 \
 $(pwd)/pglite/src/pglitec/libpglitec.a \
 -lproxyfs.js"
 
@@ -144,14 +145,14 @@ PGLITE_WITH_PGCRYPTO=1 emmake make PORTNAME=emscripten -C contrib/ dist || { ech
 # the above will also create a file with the imports that each extension needs - we pass these as input in the next step for emscripten to keep alive
 
 # Step 4: make and dist other extensions
-SAVE_PATH=$PATH
-PATH=$PATH:$INSTALL_FOLDER/bin
-emmake make OPTFLAGS="" PORTNAME=emscripten -C pglite/other_extensions -j || { echo 'emmake make OPTFLAGS="" PORTNAME=emscripten -j -C pglite/other_extensions' ; exit 41; }
-# Step 4.1: special case: make PostGIS
-cd ./pglite/ && ./build-postgis.sh && cd ../
-emmake make OPTFLAGS="" PORTNAME=emscripten -C pglite/other_extensions dist || { echo 'emmake make OPTFLAGS="" PORTNAME=emscripten -C pglite/other_extensions dist' ; exit 42; }
-emmake make OPTFLAGS="" PORTNAME=emscripten -C pglite/other_extensions dist-postgis || { echo 'emmake make OPTFLAGS="" PORTNAME=emscripten -C pglite/ dist-postgis' ; exit 43; }
-PATH=$SAVE_PATH
+# SAVE_PATH=$PATH
+# PATH=$PATH:$INSTALL_FOLDER/bin
+# emmake make PGLITE_CFLAGS=${PGLITE_CFLAGS} OPTFLAGS="" PORTNAME=emscripten -C pglite/other_extensions -j || { echo 'emmake make OPTFLAGS="" PORTNAME=emscripten -j -C pglite/other_extensions' ; exit 41; }
+# # Step 4.1: special case: make PostGIS
+# cd ./pglite/ && ./build-postgis.sh && cd ../
+# emmake make PGLITE_CFLAGS=${PGLITE_CFLAGS} OPTFLAGS="" PORTNAME=emscripten -C pglite/other_extensions dist || { echo 'emmake make OPTFLAGS="" PORTNAME=emscripten -C pglite/other_extensions dist' ; exit 42; }
+# emmake make PGLITE_CFLAGS=${PGLITE_CFLAGS} OPTFLAGS="" PORTNAME=emscripten -C pglite/other_extensions dist-postgis || { echo 'emmake make OPTFLAGS="" PORTNAME=emscripten -C pglite/ dist-postgis' ; exit 43; }
+# PATH=$SAVE_PATH
 
 # Step 5: get exported functions
 emmake make PORTNAME=emscripten -j -C src/backend pglite-exported-functions || { echo 'emmake make PORTNAME=emscripten -j -C src/backend pglite-exported-functions' ; exit 51; }
@@ -178,11 +179,13 @@ POSTGRES_PGLITE_FLAGS="\
 -sSTACK_SIZE=8MB \
 -sINITIAL_MEMORY=128MB \
 -sIMPORTED_MEMORY=1 \
+-sSHARED_MEMORY=1 \
 -sEXPORTED_RUNTIME_METHODS=$PGLITE_EXPORTED_RUNTIME_METHODS \
 -sEXPORTED_FUNCTIONS=@/install/pglite/exported_functions.txt \
 $PGPRELOAD \
 -lnodefs.js -lidbfs.js \
 -Wl,--wrap=postmaster_child_launch -Wl,--wrap=find_other_exec -Wl,--wrap=sbrk \
+-Wl,--wrap=sem_init -Wl,--wrap=sem_destroy -Wl,--wrap=sem_wait -Wl,--wrap=sem_trywait -Wl,--wrap=sem_post \
 --post-js $(pwd)/pglite/src/js/post-js-hacks.js"
 
 # Building pglite itself needs to be the last step because of the PRELOAD_FILES parameter (a list of files and folders) need to be available.

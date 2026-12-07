@@ -860,6 +860,11 @@ int EMSCRIPTEN_KEEPALIVE pgl_close(int fd) {
 
 ssize_t EMSCRIPTEN_KEEPALIVE pgl_recv(int __fd, void *__buf, size_t __n, int __flags) {
 	ssize_t got = pglite_recv(__fd, __buf, __n, __flags);
+	if (got == -2) {
+		/* nothing to read for now, on a socket that does not block */
+		errno = EWOULDBLOCK;
+		return -1;
+	}
 	return got;
 }
 
@@ -896,10 +901,43 @@ pglite_poll_t EMSCRIPTEN_KEEPALIVE pgl_set_poll_fn(pglite_poll_t poll_fn) {
     return prev;
 }
 
+/*
+* What poll() can answer without waiting. Used by the frontend when it
+* implements the waiting part of poll() itself (see pgl_poll).
+*/
+int EMSCRIPTEN_KEEPALIVE hlp_poll_now(struct pollfd fds[], ssize_t nfds) {
+    return poll(fds, nfds, 0);
+}
+
+/*
+* The descriptors a process started by the postmaster gets from it by number
+* (EXEC_BACKEND). When every process has its own descriptor table (one
+* worker per process) these numbers mean nothing in the child, and the
+* frontend has to recognize them in poll().
+*/
+__attribute__((weak)) int postmaster_alive_fds[2];
+__attribute__((weak)) void *MyProcPort = NULL;
+
+/* the read end of the pipe on which a child watches the postmaster */
+int EMSCRIPTEN_KEEPALIVE hlp_get_postmaster_death_fd(void) {
+    return postmaster_alive_fds[0];
+}
+
+/* the client socket of a backend, -1 if there is none (yet) */
+int EMSCRIPTEN_KEEPALIVE hlp_get_client_sock(void) {
+    /* struct Port starts with the socket */
+    return MyProcPort ? *(int *) MyProcPort : -1;
+}
+
 int EMSCRIPTEN_KEEPALIVE pgl_poll(struct pollfd fds[], ssize_t nfds, int timeout) {
-    // if (pglite_poll) {
-    //     return pglite_poll(fds, nfds, timeout);
-    // }
+    /*
+    * A process that can wait (it has a thread of its own) lets the frontend
+    * do so: it knows how to sleep until another process wakes us up.
+    */
+    if (pglite_poll) {
+        return pglite_poll(fds, nfds, timeout);
+    }
+    /* Otherwise we cannot wait here: give the control back if nothing is ready */
     int ret = poll(fds, nfds, 0);
     if (ret == 0 && (!MyLatch || !MyLatch->is_set))
         exit(102);

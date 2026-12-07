@@ -159,6 +159,10 @@ int EMSCRIPTEN_KEEPALIVE pgl_listen(int socket, int backlog) {
 
 int EMSCRIPTEN_KEEPALIVE pgl_accept(int socket, struct sockaddr *address, socklen_t *address_len) {
     int p[2];
+    // take the connection request off the listening socket (see
+    // hlp_trigger_new_connection), or it would look pending forever
+    char request;
+    (void) read(socket, &request, 1);
     int res = pgl_pipe(p);
     if (res == 0) {
         pipe_node_t *node = pipe_node_lookup(p[0]);
