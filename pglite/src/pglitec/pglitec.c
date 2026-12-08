@@ -15,6 +15,7 @@
  */
 
 #include <unistd.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <sys/shm.h>
 #include <sys/mman.h>
@@ -42,6 +43,7 @@
 #endif
 
 volatile int is_pglite_active = 0;
+volatile int pgliteSingleMode = 0;
 
 void EMSCRIPTEN_KEEPALIVE clear_setitimer(void) {
     struct itimerval zero = {{0, 0}, {0, 0}};
@@ -56,6 +58,51 @@ int pgl_setPGliteActive(int newValue) {
     }
 	return current;
 }
+
+int pgl_setPGliteSingleMode(int newValue) {
+    int current = pgliteSingleMode;
+    pgliteSingleMode = newValue;
+    return current;
+}
+
+/* ========== getrusage() ==========
+*
+* The getrusage() of Emscripten's libc (3.1.74) writes 16 bytes past the end
+* of the struct rusage it is given: musl hands the system call a pointer
+* 16 bytes into the struct (the kernel's layout has 32-bit times), and
+* Emscripten's stand-in for the system call clears a whole struct rusage
+* from there. Whatever comes after the struct on the stack is zeroed. In
+* PerformWalRecovery() that is the timeline of the WAL being replayed: after
+* a crash recovery the server went on writing WAL on timeline 0.
+*
+* The stand-in is a weak symbol: this one takes its place and only touches
+* what the kernel would, 4 longs of times and 14 longs of counters. No
+* resource usage is reported.
+*/
+int __syscall_getrusage(int who, intptr_t usage) {
+    (void) who;
+    memset((void *) usage, 0, 18 * sizeof(long));
+    return 0;
+}
+
+/* ========== longjmp state seen by extensions ==========
+*
+* Emscripten's longjmp sets __THREW__ and __threwValue, and every function
+* that called setjmp reads them after each call it makes. With shared memory
+* both are thread-local variables. An extension (plpgsql.so) imports their
+* addresses from the main module, but the JS glue only fills in the addresses
+* of thread-local variables in a pthreads build, which this is not: the
+* extension got an address that is not the variable's, never saw a longjmp
+* pass through it and went on running after an error.
+*
+* These give the real addresses; the worker puts them in the table the
+* extensions import from (see processWorker.ts).
+*/
+extern _Thread_local uintptr_t __THREW__;
+extern _Thread_local int __threwValue;
+
+void * EMSCRIPTEN_KEEPALIVE pgl_threw_addr(void) { return &__THREW__; }
+void * EMSCRIPTEN_KEEPALIVE pgl_threw_value_addr(void) { return &__threwValue; }
 
 /* ========== Top level exception handling ==========
 *
@@ -843,7 +890,45 @@ pglite_close_t EMSCRIPTEN_KEEPALIVE pgl_set_close_fn(pglite_close_t close_fn) {
     return prev;
 }
 
+/*
+* The pipe on which a child watches the postmaster.
+*
+* The postmaster keeps the write end of a pipe open and never writes to it;
+* a child reads from the other end to see whether the postmaster is still
+* there (PostmasterIsAlive()). With EXEC_BACKEND a child gets the pipe from
+* the postmaster as two descriptor numbers. When every process has its own
+* descriptor table these numbers mean nothing in the child: sooner or later
+* one of its own files gets the same number and the child reads from that.
+*
+* So the child takes a descriptor of its own for the read end. Nothing is
+* ever read from it: read() on it is answered by pglitec_read.c.
+*/
+extern int postmaster_alive_fds[2];
+int pgl_death_watch_fd = -1;
+
+static void pgl_adopt_death_pipe(void) {
+    int p[2];
+
+    if (pipe(p) == 0) {
+        /* p[1] stays open, to keep the number of p[0] taken */
+        pgl_death_watch_fd = p[0];
+        postmaster_alive_fds[0] = p[0];
+    }
+}
+
 int EMSCRIPTEN_KEEPALIVE pgl_close(int fd) {
+    /*
+    * The first thing a child does with the pipe is to close the
+    * postmaster's end of it (ClosePostmasterPorts()): that is where we step
+    * in. The postmaster itself never does that.
+    */
+    if (fd >= 0 && fd == postmaster_alive_fds[1] && pgl_death_watch_fd < 0) {
+        pgl_adopt_death_pipe();
+        if (pgl_death_watch_fd >= 0) {
+            /* the postmaster's end is not open here */
+            return 0;
+        }
+    }
     if (pglite_close) {
         int ret = pglite_close(fd);
         if (ret < 0) {

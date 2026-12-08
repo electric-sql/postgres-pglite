@@ -60,6 +60,9 @@
 #include "utils/memutils.h"
 #include "utils/resowner.h"
 
+#ifdef __PGLITE__
+extern int pgliteSingleMode;
+#endif
 
 /*----------
  * Shared memory area for communication between checkpointer and backends
@@ -947,7 +950,9 @@ RequestCheckpoint(int flags)
 	/*
 	 * If in a standalone backend, just do it ourselves.
 	 */
-#ifndef __PGLITE__
+#ifdef __PGLITE__
+	if (pgliteSingleMode || !IsPostmasterEnvironment)
+#else
 	if (!IsPostmasterEnvironment)
 #endif
 	{
