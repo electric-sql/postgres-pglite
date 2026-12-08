@@ -134,6 +134,26 @@ fi
 emmake make PORTNAME=emscripten -j || { echo 'error: emmake make PORTNAME=emscripten -j' ; exit 21; }
 emmake make PORTNAME=emscripten install || { echo 'error: emmake make PORTNAME=emscripten install' ; exit 23; }
 
+# Step 2.1: link libpqwalreceiver.so again, with libpq's own copies of the
+# src/common and src/port functions.
+# It has libpq linked in statically. Without these copies it takes the
+# functions from the backend when it is loaded, and libpq then refuses to
+# connect ("libpq is incorrectly linked to backend functions"). On other
+# platforms libpq.so carries them. The frontend memory functions are left
+# out: the code of the walreceiver itself must use the backend's palloc.
+(
+  WALRCV_DEPS=$(mktemp -d)
+  for lib in src/common/libpgcommon_shlib.a src/port/libpgport_shlib.a; do
+    mkdir -p "$WALRCV_DEPS/$(basename $lib .a)"
+    (cd "$WALRCV_DEPS/$(basename $lib .a)" && emar x "$OLDPWD/$lib")
+  done
+  rm -f "$WALRCV_DEPS"/*/fe_memutils*.o
+  emar crs "$WALRCV_DEPS/libpqdeps.a" "$WALRCV_DEPS"/*/*.o
+  rm -f src/backend/replication/libpqwalreceiver/libpqwalreceiver.so
+  emmake make PORTNAME=emscripten -C src/backend/replication/libpqwalreceiver \
+    SHLIB_LINK_INTERNAL="-L$(pwd)/src/interfaces/libpq -lpq $WALRCV_DEPS/libpqdeps.a" install
+) || { echo 'error: linking libpqwalreceiver.so with the libpq dependencies' ; exit 24; }
+
 # Step 3.1: make ported contrib extensions - do not install
 emmake make PORTNAME=emscripten -C contrib/ -j || { echo 'error: emmake make PORTNAME=emscripten -C contrib/ -j' ; exit 31; }
 
