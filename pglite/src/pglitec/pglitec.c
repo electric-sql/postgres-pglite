@@ -101,6 +101,33 @@ int __syscall_getrusage(int who, intptr_t usage) {
 extern _Thread_local uintptr_t __THREW__;
 extern _Thread_local int __threwValue;
 
+/*
+* Thread-local storage of this process.
+*
+* The linker points the thread-local storage of the first thread at a fixed
+* address, the one the initial values have when the module is not moved,
+* and without pthreads nothing changes that. Every process is an instance
+* of the module moved elsewhere in the common memory: their thread-local
+* variables were all the same few bytes at the bottom of that memory. One
+* process' longjmp was then seen, or cleared, by another.
+*
+* Gives the process a block of its own. To call before main().
+*/
+extern void __wasm_init_tls(void *block);
+
+void EMSCRIPTEN_KEEPALIVE pgl_init_tls(void) {
+    static int done = 0;
+    size_t size = __builtin_wasm_tls_size();
+    void *block;
+
+    if (size == 0 || done)
+        return;
+    done = 1;
+    if (posix_memalign(&block, __builtin_wasm_tls_align(), size) != 0)
+        abort();
+    __wasm_init_tls(block);
+}
+
 void * EMSCRIPTEN_KEEPALIVE pgl_threw_addr(void) { return &__THREW__; }
 void * EMSCRIPTEN_KEEPALIVE pgl_threw_value_addr(void) { return &__threwValue; }
 
