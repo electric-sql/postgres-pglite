@@ -134,28 +134,39 @@ fi
 emmake make PORTNAME=emscripten -j || { echo 'error: emmake make PORTNAME=emscripten -j' ; exit 21; }
 emmake make PORTNAME=emscripten install || { echo 'error: emmake make PORTNAME=emscripten install' ; exit 23; }
 
-# Step 2.1: link libpqwalreceiver.so again, with libpq's own copies of the
-# src/common and src/port functions.
-# It has libpq linked in statically. Without these copies it takes the
-# functions from the backend when it is loaded, and libpq then refuses to
+# Step 2.1: link the libraries that carry libpq again, with libpq's own
+# copies of the src/common and src/port functions.
+# They have libpq linked in statically. Without these copies they take the
+# functions from the backend when they are loaded, and libpq then refuses to
 # connect ("libpq is incorrectly linked to backend functions"). On other
 # platforms libpq.so carries them. The frontend memory functions are left
-# out: the code of the walreceiver itself must use the backend's palloc.
+# out: the code of these libraries must use the backend's palloc (the few
+# pg_* allocation functions the copies need are in pglitec_fe.c).
+LIBPQ_DEPS=$(mktemp -d)
 (
-  WALRCV_DEPS=$(mktemp -d)
   for lib in src/common/libpgcommon_shlib.a src/port/libpgport_shlib.a; do
-    mkdir -p "$WALRCV_DEPS/$(basename $lib .a)"
-    (cd "$WALRCV_DEPS/$(basename $lib .a)" && emar x "$OLDPWD/$lib")
+    mkdir -p "$LIBPQ_DEPS/$(basename $lib .a)"
+    (cd "$LIBPQ_DEPS/$(basename $lib .a)" && emar x "$OLDPWD/$lib")
   done
-  rm -f "$WALRCV_DEPS"/*/fe_memutils*.o
-  emar crs "$WALRCV_DEPS/libpqdeps.a" "$WALRCV_DEPS"/*/*.o
-  rm -f src/backend/replication/libpqwalreceiver/libpqwalreceiver.so
-  emmake make PORTNAME=emscripten -C src/backend/replication/libpqwalreceiver \
-    SHLIB_LINK_INTERNAL="-L$(pwd)/src/interfaces/libpq -lpq $WALRCV_DEPS/libpqdeps.a" install
-) || { echo 'error: linking libpqwalreceiver.so with the libpq dependencies' ; exit 24; }
+  rm -f "$LIBPQ_DEPS"/*/fe_memutils*.o
+  emar crs "$LIBPQ_DEPS/libpqdeps.a" "$LIBPQ_DEPS"/*/*.o
+) || { echo 'error: collecting the libpq dependencies' ; exit 24; }
+
+# usage: link_with_libpq_deps <directory> <library> [make target]
+link_with_libpq_deps() {
+  rm -f "$1/$2"
+  emmake make PORTNAME=emscripten -C "$1" \
+    SHLIB_LINK_INTERNAL="-L$(pwd)/src/interfaces/libpq -lpq $LIBPQ_DEPS/libpqdeps.a" ${3:-all} \
+    || { echo "error: linking $2 with the libpq dependencies" ; exit 24; }
+}
+
+link_with_libpq_deps src/backend/replication/libpqwalreceiver libpqwalreceiver.so install
 
 # Step 3.1: make ported contrib extensions - do not install
 emmake make PORTNAME=emscripten -C contrib/ -j || { echo 'error: emmake make PORTNAME=emscripten -C contrib/ -j' ; exit 31; }
+
+link_with_libpq_deps contrib/dblink dblink.so
+link_with_libpq_deps contrib/postgres_fdw postgres_fdw.so
 
 # Step 3.2 pgcrypto - special case
 cd ./pglite && ./build-pgcrypto.sh && cd ../
@@ -176,6 +187,12 @@ PGLITE_WITH_PGCRYPTO=1 emmake make PORTNAME=emscripten -C contrib/ dist || { ech
 
 # Step 5: get exported functions
 emmake make PORTNAME=emscripten -j -C src/backend pglite-exported-functions || { echo 'emmake make PORTNAME=emscripten -j -C src/backend pglite-exported-functions' ; exit 51; }
+
+# Step 5.1: ProcessInterrupts is wrapped (-Wl,--wrap, see pglitec_launch.c),
+# which leaves no symbol of that name to export. The extensions call it too
+# (CHECK_FOR_INTERRUPTS): export the wrapper, the frontend gives it to them
+# under the name they ask for (see instantiateWasm in pglite-utils).
+sed -i 's/^_ProcessInterrupts$/___wrap_ProcessInterrupts/' /install/pglite/exported_functions.txt
 
 # Step 6: make and install pglite
 PGROOT=/pglite
@@ -206,6 +223,7 @@ POSTGRES_PGLITE_FLAGS="\
 $PGPRELOAD \
 -lnodefs.js -lidbfs.js \
 -Wl,--wrap=postmaster_child_launch -Wl,--wrap=find_other_exec -Wl,--wrap=sbrk \
+-Wl,--wrap=ProcessInterrupts -Wl,--wrap=setitimer \
 -Wl,--wrap=sem_init -Wl,--wrap=sem_destroy -Wl,--wrap=sem_wait -Wl,--wrap=sem_trywait -Wl,--wrap=sem_post \
 --post-js $(pwd)/pglite/src/js/post-js-hacks.js"
 

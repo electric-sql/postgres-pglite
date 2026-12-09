@@ -6,6 +6,7 @@
  * NOTES
  *    Linked with -Wl,--wrap=postmaster_child_launch: every call to
  *    postmaster_child_launch() made by Postgres lands here first.
+ *    (Further down: find_other_exec and ProcessInterrupts.)
  *
  *    With EXEC_BACKEND, postmaster_child_launch() writes the child's
  *    parameters to a temp file and then calls fork() + execv(). Our fork()
@@ -87,4 +88,82 @@ __wrap_find_other_exec(const char *argv0, const char *target,
 	(void) versionstr;
 	snprintf(retpath, 1024 /* MAXPGPATH */ , "%s", my_exec_path);
 	return 0;
+}
+
+/*
+ * Linked with -Wl,--wrap=ProcessInterrupts.
+ *
+ * Signals are not asynchronous here: the frontend runs the handler of a
+ * signal when the process looks around, which it only does where it waits
+ * (poll). A process that is busy computing would never see a cancel
+ * request, a termination or a timeout.
+ *
+ * Postgres checks for interrupts all the time while it computes:
+ * CHECK_FOR_INTERRUPTS() tests InterruptPending and calls
+ * ProcessInterrupts(). So whoever sends a signal also sets the
+ * InterruptPending of the target (all processes are in the same memory, the
+ * frontend knows where the variable is from hlp_interrupt_pending_addr),
+ * and the call lands here: the handlers of the pending signals run first,
+ * and set what ProcessInterrupts() then acts upon.
+ */
+#include <signal.h>
+#include <string.h>
+
+extern volatile sig_atomic_t InterruptPending;
+extern void __real_ProcessInterrupts(void);
+
+typedef void (*pglite_interrupts_t)(void);
+static pglite_interrupts_t pglite_interrupts = NULL;
+
+void
+pgl_set_interrupts_fn(pglite_interrupts_t interrupts_fn)
+{
+	pglite_interrupts = interrupts_fn;
+}
+
+void *
+hlp_interrupt_pending_addr(void)
+{
+	return (void *) &InterruptPending;
+}
+
+void
+__wrap_ProcessInterrupts(void)
+{
+	if (pglite_interrupts)
+		pglite_interrupts();
+	__real_ProcessInterrupts();
+}
+
+/*
+ * Linked with -Wl,--wrap=setitimer.
+ *
+ * The C library keeps track of the timer itself and raises SIGALRM with
+ * raise() when it finds it expired, which it checks whenever the process
+ * sleeps (usleep). It knows nothing of the handlers of Postgres, which are
+ * kept by the frontend (pgl_sigaction): for the library the signal has no
+ * handler, and its default action ends the process (exit status 142).
+ * That hit the startup process of a standby, which sleeps with a timer
+ * running while it waits for a recovery conflict to go away.
+ *
+ * So a process with a frontend that delivers signals (the one that set
+ * pgl_set_interrupts_fn) gives the timer to the frontend alone.
+ */
+#include <sys/time.h>
+
+extern int __real_setitimer(int which, const struct itimerval *restrict new_value,
+							struct itimerval *restrict old_value);
+extern int _setitimer_js(int which, double timeout_ms);
+
+int
+__wrap_setitimer(int which, const struct itimerval *restrict new_value,
+				 struct itimerval *restrict old_value)
+{
+	if (!pglite_interrupts)
+		return __real_setitimer(which, new_value, old_value);
+	if (old_value)
+		memset(old_value, 0, sizeof(*old_value));
+	return _setitimer_js(which,
+						 new_value->it_value.tv_sec * 1000.0 +
+						 new_value->it_value.tv_usec / 1000.0);
 }

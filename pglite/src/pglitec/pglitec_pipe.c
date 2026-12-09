@@ -32,6 +32,7 @@ typedef struct pipe_node {
     void *data;
     bool listening;
     bool accepted;
+    bool connected;
     struct pipe_node *next;
 } pipe_node_t;
 
@@ -45,6 +46,7 @@ static void pipe_list_add(int fd_read, int fd_write, int *pipedes, void *data) {
     node->data = data;
     node->listening = false;
     node->accepted = false;
+    node->connected = false;
     node->next = pipe_list;
     pipe_list = node;
 }
@@ -128,13 +130,47 @@ int EMSCRIPTEN_KEEPALIVE pgl_pipe(int __pipedes[2]) {
     return res;
 }
 
+extern int hlp_get_client_sock(void);
+
 int EMSCRIPTEN_KEEPALIVE pgl_socket(int domain, int type, int protocol) {
     int p[2];
-    int res = pgl_pipe(p);
-    if (res == 0) {
-        return p[0];
+    for (;;) {
+        int res = pgl_pipe(p);
+        if (res != 0) {
+            return res;
+        }
+        /*
+        * A backend knows its client socket by the number it had in the
+        * postmaster. That number is not open in this process, so a new
+        * descriptor can get it, and the frontend could not tell the two
+        * apart: what the backend sends to its client would go to the
+        * server it has connected to. Leave such a descriptor open and
+        * unused, and take the next one.
+        */
+        if (p[0] != hlp_get_client_sock()) {
+            return p[0];
+        }
     }
-    return res;
+}
+
+/*
+* A socket that made an outgoing connection (see pgl_connect). The
+* descriptor the caller holds is one end of a pipe that only serves to have
+* a number of our own; the other end goes away with it.
+*/
+void pgl_socket_connected(int fd) {
+    pipe_node_t *node = pipe_node_lookup(fd);
+    if (node) {
+        node->connected = true;
+    }
+}
+
+void pgl_socket_closing(int fd) {
+    pipe_node_t *node = pipe_node_lookup(fd);
+    if (node && node->connected && node->fd_read == fd) {
+        close(node->fd_write);
+        pipe_remove(fd);
+    }
 }
 
 int EMSCRIPTEN_KEEPALIVE pgl_bind(int socket, const struct sockaddr *address, socklen_t address_len) {

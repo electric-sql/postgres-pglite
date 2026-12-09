@@ -800,7 +800,14 @@ int EMSCRIPTEN_KEEPALIVE pgl_setsockopt(int __fd, int __level, int __optname,
 int EMSCRIPTEN_KEEPALIVE pgl_getsockopt(int __fd, int __level, int __optname,
 	void *__restrict __optval,
 	socklen_t *__restrict __optlen) {
-	// dummy 
+	/*
+	* Nothing to report: 0 for whatever is asked. That includes SO_ERROR,
+	* which libpq reads after connect(): connect() only returns once the
+	* connection is made (see pgl_connect).
+	*/
+	if (__optval && __optlen) {
+		memset(__optval, 0, *__optlen);
+	}
 	return 0;
 }
 
@@ -943,6 +950,8 @@ static void pgl_adopt_death_pipe(void) {
     }
 }
 
+extern void pgl_socket_closing(int fd);
+
 int EMSCRIPTEN_KEEPALIVE pgl_close(int fd) {
     /*
     * The first thing a child does with the pipe is to close the
@@ -959,10 +968,12 @@ int EMSCRIPTEN_KEEPALIVE pgl_close(int fd) {
     if (pglite_close) {
         int ret = pglite_close(fd);
         if (ret < 0) {
+            pgl_socket_closing(fd);
             return close(fd);
         }
         return ret;
     }
+    pgl_socket_closing(fd);
     return close(fd);
 }
 
@@ -986,11 +997,43 @@ ssize_t EMSCRIPTEN_KEEPALIVE pgl_recv(int __fd, void *__buf, size_t __n, int __f
 
 ssize_t EMSCRIPTEN_KEEPALIVE pgl_send(int __fd, const void *__buf, size_t __n, int __flags) {
 	ssize_t wrote = pglite_send(__fd, __buf, __n, __flags);
+	if (wrote == -3) {
+		/* the peer closed the connection */
+		errno = EPIPE;
+		return -1;
+	}
 	return wrote;
 }
 
+/*
+* Outgoing connections (libpq used inside the server: the walreceiver,
+* dblink, postgres_fdw...)
+*
+* The frontend owns the real socket. connect() hands it the address and
+* waits for the connection to be made; from then on the frontend recognizes
+* the descriptor in recv(), send(), poll() and close().
+* The callback returns 0, or the errno of the failure.
+*/
+typedef int (*pglite_connect_t)(int fd, const struct sockaddr *address, socklen_t address_len);
+pglite_connect_t pglite_connect = NULL;
+
+pglite_connect_t EMSCRIPTEN_KEEPALIVE pgl_set_connect_fn(pglite_connect_t connect_fn) {
+    pglite_connect_t prev = pglite_connect;
+    pglite_connect = connect_fn;
+    return prev;
+}
+
+extern void pgl_socket_connected(int fd);
+
 int EMSCRIPTEN_KEEPALIVE pgl_connect(int socket, const struct sockaddr *address, socklen_t address_len) {
-	// dummy
+	if (pglite_connect) {
+		int err = pglite_connect(socket, address, address_len);
+		if (err != 0) {
+			errno = err < 0 ? -err : err;
+			return -1;
+		}
+		pgl_socket_connected(socket);
+	}
 	return 0;
 }
 
