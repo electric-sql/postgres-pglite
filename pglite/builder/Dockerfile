@@ -25,7 +25,7 @@ WORKDIR /src
 ENV EMCC_COMMON_FLAGS="-O2 -fPIC -sWASM_BIGINT"
 
 WORKDIR /src
-RUN curl -L https://www.zlib.net/zlib-1.3.2.tar.gz | tar -xz
+RUN curl -L https://www.zlib.net/fossils/zlib-1.3.2.tar.gz | tar -xz
 WORKDIR /src/zlib-1.3.2
 RUN CFLAGS="${EMCC_COMMON_FLAGS}" CXXFLAGS="${EMCC_COMMON_FLAGS}" emconfigure ./configure --static --prefix=/install/libs
 RUN emmake make -j && emmake make install
@@ -232,6 +232,21 @@ WORKDIR /install/libs/lib
 RUN ln -s libuuid.a libossp-uuid.a # contrib extensions use -lossp-uuid
 RUN ${LLVM_NM} /install/libs/lib/libossp-uuid.a | awk '$2 ~ /^[TDB]$/ {print $3}' | sed '/^$/d' | sort -u > /install/exports/libossp-uuid.exports
 
+# libtar: used by pglite itself (see pglite/src/pglitec/pglitec.c) to dump/load tarballs of the data dir and to unpack extension bundles.
+# It is built as a side module (libtar.so) that gets packaged with pglite and dlopen'ed at runtime.
+WORKDIR /src
+RUN git clone https://github.com/tklauser/libtar.git && cd libtar && git checkout 6379b5d2ae777dad576aeae70566740670057821
+WORKDIR /src/libtar
+RUN autoreconf --force --install
+RUN CFLAGS="${EMCC_COMMON_FLAGS}" emconfigure ./configure --disable-shared --enable-static --without-zlib --prefix=/install/libs
+# only the library is needed, not the libtar command line tool
+RUN emmake make -C lib -j && emmake make -C lib install
+RUN emcc ${EMCC_COMMON_FLAGS} -shared -sSIDE_MODULE=1 -Wl,--whole-archive /install/libs/lib/libtar.a -Wl,--no-whole-archive -o /install/libs/lib/libtar.so
+RUN ${LLVM_NM} /install/libs/lib/libtar.a | awk '$2 ~ /^[TDB]$/ {print $3}' | sed '/^$/d' | sort -u > /install/exports/libtar.exports
+# symbols that libtar.so needs from the main module - these have to be kept alive (exported) when linking pglite
+RUN ${LLVM_NM} --undefined-only /install/libs/lib/libtar.a | awk '$1 == "U" {print $2}' | sed '/^$/d' | sort -u > /tmp/libtar.undef.txt
+RUN comm -23 /tmp/libtar.undef.txt /install/exports/libtar.exports | grep -v -E '^__(indirect_function_table|memory_base|table_base|stack_pointer)$' > /install/imports/libtar.imports
+
 ARG TARGETARCH
 FROM emscripten/emsdk:${EMSDK_VER} AS base-amd64
 FROM emscripten/emsdk:${EMSDK_VER}-arm64 AS base-arm64
@@ -250,7 +265,11 @@ ARG LIB_EXPORTS_DIR=/install/exports
 ENV LIB_EXPORTS_DIR=${LIB_EXPORTS_DIR}
 
 COPY --from=builder /install/libs ${INSTALL_PREFIX}
+ARG LIB_IMPORTS_DIR=/install/imports
+ENV LIB_IMPORTS_DIR=${LIB_IMPORTS_DIR}
+
 COPY --from=builder /install/exports ${LIB_EXPORTS_DIR}
+COPY --from=builder /install/imports ${LIB_IMPORTS_DIR}
 
 # allow access to anyone 
 RUN chmod -R 777 /install

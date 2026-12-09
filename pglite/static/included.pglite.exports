@@ -339,6 +339,8 @@ pgl_pq_flush
 pgl_sendConnData
 pgl_setPGliteActive
 pgl_startPGlite
+pgl_tar_create
+pgl_tar_extract
 post_parse_analyze_hook
 PostgresMainLongJmp
 PostgresMainLoopOnce

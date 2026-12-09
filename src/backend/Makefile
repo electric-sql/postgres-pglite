@@ -118,7 +118,8 @@ pglite-exported-functions:
 	$(LIB_EXPORTS_DIR)/libproj.exports \
 	$(LIB_EXPORTS_DIR)/libgeos.exports \
 	| sort -u > '/install/pglite/excluded.imports.gen'
-	cat $(DESTDIR)$(emscripten_extension_imports_dir)/*.imports '$(top_builddir)/pglite/static/included.pglite.exports' | \
+	cat $(DESTDIR)$(emscripten_extension_imports_dir)/*.imports '$(top_builddir)/pglite/static/included.pglite.exports' \
+	$(LIB_IMPORTS_DIR)/libtar.imports | \
 	sort -u | \
 	grep -v -E '^(invoke_|__indirect_function_table)' | \
 	grep -Fvx -f '/install/pglite/excluded.imports.gen' | \

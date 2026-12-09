@@ -27,7 +27,8 @@ fi
 
 # first build pglite-libc object WITHOUT the overriding flags
 # pushd pglite/src/pglitec && emcc -g --no-wasm-opt -gsource-map -static -fPIC -o pglitec.o -c pglitec.c && popd
-pushd pglite/src/pglitec && emcc $PGLITE_CFLAGS -static -fpic -o pglitec.o -c pglitec.c && popd
+# libtar.h is needed for the tarball functions (see the "tar" section in pglitec.c)
+pushd pglite/src/pglitec && emcc $PGLITE_CFLAGS -I$INSTALL_PREFIX/include -static -fpic -o pglitec.o -c pglitec.c && popd
 
 # -Dread=pgl_read -Dwrite=pgl_write
 PGLITE_CFLAGS="$PGLITE_CFLAGS \
@@ -165,6 +166,7 @@ PGPRELOAD="\
 --preload-file $(pwd)/pglite/static/empty@/pglite/bin/postgres \
 --preload-file $PGROOT/share/postgresql@/pglite/share/postgresql \
 --preload-file $PGROOT/lib/postgresql@/pglite/lib/postgresql \
+--preload-file $INSTALL_PREFIX/lib/libtar.so@/pglite/lib/libtar.so \
 --preload-file $(pwd)/pglite/static/password@/pglite/password \
 --preload-file $(pwd)/pglite/static/empty@/pglite/pgstdin \
 --preload-file $(pwd)/pglite/static/empty@/pglite/pgstdout \
