@@ -162,6 +162,242 @@ static bool doing_extended_query_message = false;
 #define EMSCRIPTEN_KEEPALIVE
 // TODO: an include for libpglite
 #endif
+#include "catalog/pg_class_d.h"
+#include "executor/executor.h"
+#include "optimizer/planner.h"
+
+/*
+ * PGlite query-result cache hooks.
+ *
+ * Tracks a monotonic write/state epoch (pgl_cache_epoch) and whether the most
+ * recently executed top-level query is safe to cache in JS.
+ */
+static uint32 pgl_cache_epoch = 1;
+static bool pgl_last_query_cacheable = false;
+static bool pgl_query_disqualified = false;
+static bool pgl_top_select_seen = false;
+static int pgl_exec_depth = 0;
+static bool pgl_cache_hooks_installed = false;
+
+static planner_hook_type prev_pgl_planner = NULL;
+static ExecutorStart_hook_type prev_pgl_ExecutorStart = NULL;
+static ExecutorEnd_hook_type prev_pgl_ExecutorEnd = NULL;
+static ProcessUtility_hook_type prev_pgl_ProcessUtility = NULL;
+
+#define PGL_PLAN_TAG_MASK	INT64CONST(0xfffffffffffffffc)
+#define PGL_PLAN_TAG		INT64CONST(0x70676c6361636800)
+
+static PlannedStmt *
+pgl_cache_planner(Query *parse, const char *query_string, int cursorOptions,
+				  ParamListInfo boundParams, ExplainState *es)
+{
+	bool		has_volatile = contain_volatile_functions((Node *) parse);
+	bool		has_mutable = has_volatile || contain_mutable_functions((Node *) parse);
+	ListCell   *lc;
+	PlannedStmt *result;
+
+	if (!has_mutable)
+	{
+		foreach(lc, parse->rtable)
+		{
+			RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+
+			if (rte->tablesample != NULL ||
+				(rte->rtekind == RTE_RELATION &&
+				 rte->relkind == RELKIND_FOREIGN_TABLE))
+			{
+				has_mutable = true;
+				break;
+			}
+		}
+	}
+
+	result = prev_pgl_planner
+		? prev_pgl_planner(parse, query_string, cursorOptions, boundParams, es)
+		: standard_planner(parse, query_string, cursorOptions, boundParams, es);
+
+	if (result->partPruneInfos != NIL)
+		has_mutable = true;
+
+	if (result->planId == 0)
+		result->planId = PGL_PLAN_TAG | (has_volatile ? 3 : (has_mutable ? 2 : 1));
+	return result;
+}
+
+static void
+pgl_cache_ExecutorStart(QueryDesc *queryDesc, int eflags)
+{
+	bool		is_top = (pgl_exec_depth == 0);
+	PlannedStmt *pstmt = queryDesc->plannedstmt;
+	uint8		flags = ((pstmt->planId & PGL_PLAN_TAG_MASK) == PGL_PLAN_TAG)
+		? (uint8) (pstmt->planId & 3)
+		: 0;
+
+	pgl_exec_depth++;
+	if (eflags & EXEC_FLAG_EXPLAIN_ONLY)
+	{
+		pgl_query_disqualified = true;
+		pgl_last_query_cacheable = false;
+	}
+	else if (pstmt->commandType != CMD_SELECT ||
+			 pstmt->hasModifyingCTE ||
+			 pstmt->rowMarks != NIL ||
+			 flags == 3)
+	{
+		pgl_cache_epoch++;
+		pgl_query_disqualified = true;
+		pgl_last_query_cacheable = false;
+	}
+	else if (flags != 1)
+	{
+		pgl_query_disqualified = true;
+		pgl_last_query_cacheable = false;
+	}
+	else if (is_top)
+	{
+		if (pgl_top_select_seen)
+		{
+			pgl_query_disqualified = true;
+			pgl_last_query_cacheable = false;
+		}
+		else
+		{
+			pgl_top_select_seen = true;
+			if (!pgl_query_disqualified)
+				pgl_last_query_cacheable = true;
+		}
+	}
+
+	if (prev_pgl_ExecutorStart)
+		prev_pgl_ExecutorStart(queryDesc, eflags);
+	else
+		standard_ExecutorStart(queryDesc, eflags);
+}
+
+static void
+pgl_cache_ExecutorEnd(QueryDesc *queryDesc)
+{
+	if (prev_pgl_ExecutorEnd)
+		prev_pgl_ExecutorEnd(queryDesc);
+	else
+		standard_ExecutorEnd(queryDesc);
+
+	if (pgl_exec_depth > 0)
+		pgl_exec_depth--;
+}
+
+static void
+pgl_cache_ProcessUtility(PlannedStmt *pstmt,
+						 const char *queryString,
+						 bool readOnlyTree,
+						 ProcessUtilityContext context,
+						 ParamListInfo params,
+						 QueryEnvironment *queryEnv,
+						 DestReceiver *dest,
+						 QueryCompletion *qc)
+{
+	Node	   *parsetree = pstmt->utilityStmt;
+
+	pgl_query_disqualified = true;
+	pgl_last_query_cacheable = false;
+
+	if (parsetree == NULL)
+		pgl_cache_epoch++;
+	else
+	{
+		switch (nodeTag(parsetree))
+		{
+			case T_VariableShowStmt:
+			case T_TransactionStmt:
+			case T_CheckPointStmt:
+				break;
+			case T_ExplainStmt:
+				if (((ExplainStmt *) parsetree)->options != NIL)
+					pgl_cache_epoch++;
+				break;
+			default:
+				pgl_cache_epoch++;
+				break;
+		}
+	}
+
+	if (prev_pgl_ProcessUtility)
+		prev_pgl_ProcessUtility(pstmt, queryString, readOnlyTree, context,
+								params, queryEnv, dest, qc);
+	else
+		standard_ProcessUtility(pstmt, queryString, readOnlyTree, context,
+								params, queryEnv, dest, qc);
+}
+
+static void
+pgl_cache_xact_callback(XactEvent event, void *arg)
+{
+	switch (event)
+	{
+		case XACT_EVENT_COMMIT:
+		case XACT_EVENT_PARALLEL_COMMIT:
+			pgl_exec_depth = 0;
+			if (TransactionIdIsValid(GetCurrentTransactionIdIfAny()))
+				pgl_cache_epoch++;
+			break;
+		case XACT_EVENT_ABORT:
+		case XACT_EVENT_PARALLEL_ABORT:
+			pgl_exec_depth = 0;
+			pgl_cache_epoch++;
+			pgl_query_disqualified = true;
+			pgl_last_query_cacheable = false;
+			break;
+		default:
+			break;
+	}
+}
+
+static void
+pgl_init_cache_hooks(void)
+{
+	if (pgl_cache_hooks_installed)
+		return;
+	pgl_cache_hooks_installed = true;
+
+	prev_pgl_planner = planner_hook;
+	planner_hook = pgl_cache_planner;
+
+	prev_pgl_ExecutorStart = ExecutorStart_hook;
+	ExecutorStart_hook = pgl_cache_ExecutorStart;
+
+	prev_pgl_ExecutorEnd = ExecutorEnd_hook;
+	ExecutorEnd_hook = pgl_cache_ExecutorEnd;
+
+	prev_pgl_ProcessUtility = ProcessUtility_hook;
+	ProcessUtility_hook = pgl_cache_ProcessUtility;
+
+	RegisterXactCallback(pgl_cache_xact_callback, NULL);
+}
+
+EMSCRIPTEN_KEEPALIVE uint32
+pgl_get_cache_epoch(void)
+{
+	return pgl_cache_epoch;
+}
+
+EMSCRIPTEN_KEEPALIVE int
+pgl_get_last_query_cacheable(void)
+{
+	return (pgl_last_query_cacheable &&
+			!pgl_query_disqualified &&
+			!IsTransactionBlock() &&
+			!IsAbortedTransactionBlockState()) ? 1 : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE int
+pgl_get_tx_state(void)
+{
+	if (IsAbortedTransactionBlockState())
+		return 2;
+	if (IsTransactionBlock())
+		return 1;
+	return 0;
+}
 
 extern bool ignore_till_sync;
 extern bool send_ready_for_query;
@@ -217,6 +453,7 @@ void pgl_startPGlite() {
 				(errmsg("could not load %s", HbaFileName)));
 	}
 
+	pgl_init_cache_hooks();
 }
 
 void pgl_pq_flush() {
@@ -2452,6 +2689,10 @@ exec_execute_message(const char *portal_name, long max_rows)
 		 * too.
 		 */
 		MyXactFlags |= XACT_FLAGS_PIPELINING;
+#ifdef __PGLITE__
+		pgl_query_disqualified = true;
+		pgl_last_query_cacheable = false;
+#endif
 	}
 
 	/*
@@ -4477,6 +4718,11 @@ PostgresMainLongJmp()
 
 		/* __PGLITE__ */
 		/* added for pglite from the main loop here*/
+#ifdef __PGLITE__
+		pgl_exec_depth = 0;
+		pgl_query_disqualified = true;
+		pgl_last_query_cacheable = false;
+#endif
 		if (!ignore_till_sync)
 			send_ready_for_query = true;	/* after error recovery */		
 }
@@ -4737,6 +4983,12 @@ PostgresMainLoopOnce()
 
 					/* Set statement_timestamp() */
 					SetCurrentStatementStartTimestamp();
+#ifdef __PGLITE__
+					pgl_exec_depth = 0;
+					pgl_last_query_cacheable = false;
+					pgl_query_disqualified = false;
+					pgl_top_select_seen = false;
+#endif
 
 					query_string = pq_getmsgstring(&input_message);
 					pq_getmsgend(&input_message);
@@ -4790,6 +5042,12 @@ PostgresMainLoopOnce()
 
 				/* Set statement_timestamp() */
 				SetCurrentStatementStartTimestamp();
+#ifdef __PGLITE__
+				pgl_exec_depth = 0;
+				pgl_last_query_cacheable = false;
+				pgl_query_disqualified = false;
+				pgl_top_select_seen = false;
+#endif
 
 				/*
 				 * this message is complex enough that it seems best to put
@@ -4825,6 +5083,11 @@ PostgresMainLoopOnce()
 
 				/* Set statement_timestamp() */
 				SetCurrentStatementStartTimestamp();
+#ifdef __PGLITE__
+				pgl_cache_epoch++;
+				pgl_query_disqualified = true;
+				pgl_last_query_cacheable = false;
+#endif
 
 				/* Report query to various monitoring facilities. */
 				pgstat_report_activity(STATE_FASTPATH, NULL);
