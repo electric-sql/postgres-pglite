@@ -248,7 +248,7 @@ generated-parser-sources:
 
 ##########################################################################
 
-install: all installdirs install-bin
+install: all installdirs install-bin install-libpglite
 ifeq ($(PORTNAME), cygwin)
 ifeq ($(MAKE_DLL), true)
 	$(INSTALL_DATA) libpostgres.a '$(DESTDIR)$(libdir)/libpostgres.a'
@@ -306,6 +306,9 @@ install-pglite:
 	$(INSTALL_PROGRAM) pglite.js '$(DESTDIR)$(bindir)/pglite.js'
 	$(INSTALL_PROGRAM) pglite.data '$(DESTDIR)$(bindir)/pglite.data'
 endif
+
+install-libpglite:
+	$(INSTALL_PROGRAM) libpglite.so '$(DESTDIR)$(bindir)/libpglite.so'
 
 .PHONY: install-pglite
 
