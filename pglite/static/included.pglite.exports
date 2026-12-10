@@ -334,6 +334,9 @@ pg_sprintf
 pg_strcasecmp
 pg_strong_random
 pg_vsnprintf
+pgl_get_cache_epoch
+pgl_get_last_query_cacheable
+pgl_get_tx_state
 pgl_getMyProcPort
 pgl_pq_flush
 pgl_sendConnData

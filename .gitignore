@@ -53,3 +53,4 @@ lib*.pc
 dist
 *.defs.txt
 *.undef.txt
+.DS_Store
