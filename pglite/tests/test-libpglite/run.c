@@ -1,10 +1,58 @@
 #include <dlfcn.h>
 #include <stdio.h>
+#include <string.h>
 #include <unistd.h>
 #include "pglite.h"
 
+/* data waiting to be read by the backend (frontend -> backend) */
+static const unsigned char *fe_data = NULL;
+static size_t fe_length = 0;
+static size_t fe_offset = 0;
+
+/* the backend reads the pending frontend data through this callback */
 ssize_t pglite_read(void *buffer, size_t max_length) {
-    return 0;
+    size_t length = fe_length - fe_offset;
+    if (length > max_length)
+        length = max_length;
+    memcpy(buffer, fe_data + fe_offset, length);
+    fe_offset += length;
+    return length;
+}
+
+/*
+ * Send a wire protocol message to the backend and let it process it.
+ * Same idea as execProtocolRawSync() in packages/pglite/src/pglite.ts
+ */
+static void exec_protocol(const unsigned char *message, size_t length) {
+    fe_data = message;
+    fe_length = length;
+    fe_offset = 0;
+
+    while (fe_offset < fe_length || pq_buffer_remaining_data() > 0) {
+        if (PostgresMainLoopOnce() == PGLITE_EXIT_DONE)
+            break; /* the backend has exited */
+    }
+}
+
+/*
+ * Close the database in an orderly manner, see close() in packages/pglite/src/pglite.ts
+ */
+static void close_db(void) {
+    /* Terminate message, same as serialize.end(): 'X' + int32 length (4) */
+    static const unsigned char end_message[] = { 'X', 0, 0, 0, 4 };
+
+    /*
+     * PGlite is not active anymore: Terminate makes the backend shut down via proc_exit(0).
+     * proc_exit() runs the shutdown callbacks (shutdown checkpoint etc.), then calls exit(),
+     * which libpglite turns into a return to us instead of terminating the process.
+     */
+    pgl_setPGliteActive(0);
+    exec_protocol(end_message, sizeof(end_message));
+
+    if (pgl_has_exited())
+        printf("\nbackend exited with status %d\n", pgl_get_exit_status());
+    else
+        printf("\nbackend did not exit!\n");
 }
 
 ssize_t pglite_write(void *buffer, size_t length) {
@@ -64,8 +112,14 @@ int main(void) {
     printf("%d\n", ret);
     pgl_set_rw_cbs(&pglite_read, &pglite_write);
     putc(EOF, stdin);
-    pglite_main(argc, args);
+    ret = pglite_main(argc, args);
+    if (ret != PGLITE_EXIT_ALIVE) {
+        printf("pglite_main failed: %d\n", ret);
+        return 1;
+    }
     pgl_startPGlite();
-    return 0;
+    close_db();
+    printf("host application still running after closing the database\n");
+    return pgl_has_exited() && pgl_get_exit_status() == 0 ? 0 : 1;
 }
 

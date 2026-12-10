@@ -222,8 +222,38 @@ void EMSCRIPTEN_KEEPALIVE pgl_run_atexit_funcs(void) {
 FILE* pgl_stdin = NULL;
 FILE* pgl_stdout = NULL;
 
+/* ========== exit handling when hosted as a library (libpglite) ==========
+*
+* When Postgres is embedded in a host application, exit() must not terminate the host.
+* The entry points called by the host (pglite_main, PostgresMainLoopOnce) set pgl_exit_jmp
+* to a jump buffer on their own stack before running backend code. exit() then does what
+* libc would do before terminating (run the atexit functions, flush the streams) and jumps
+* back to that entry point, which returns to the host.
+* Postgres' own cleanup is not affected: proc_exit() runs all its callbacks before calling exit().
+*
+* pgl_hosted is set by pglite_main(); the wasm build and the postgres executable never set it,
+* so exit() keeps terminating there.
+*/
+volatile int pgl_hosted = 0;
+sigjmp_buf *volatile pgl_exit_jmp = NULL;
+volatile int pgl_exited = 0;
+volatile int pgl_exit_status = 0;
+
+/* returns != 0 once the backend has exited; it cannot be used anymore after that */
+int EMSCRIPTEN_KEEPALIVE
+pgl_has_exited(void) {
+    return pgl_exited;
+}
+
+/* the status passed to exit() by the backend; only meaningful if pgl_has_exited() */
+int EMSCRIPTEN_KEEPALIVE
+pgl_get_exit_status(void) {
+    return pgl_exit_status;
+}
+
 /*
 * we override exit() to make sure we cleanup the stdin/stdout file descriptors
+* and to return to the host instead of terminating it when used as a library (see above).
 */
 void EMSCRIPTEN_KEEPALIVE
 pgl_exit(int status) {
@@ -237,6 +267,20 @@ pgl_exit(int status) {
         pgl_stdout = NULL;
     }
     optind = 1;
+
+    if (pgl_exit_jmp != NULL) {
+        sigjmp_buf *target = pgl_exit_jmp;
+
+        /* disarm first: an exit() from an atexit function must not come back here */
+        pgl_exit_jmp = NULL;
+        pgl_run_atexit_funcs();
+        fflush(NULL);
+
+        pgl_exit_status = status;
+        pgl_exited = 1;
+        siglongjmp(*target, 1);
+    }
+
     exit(status);
 }
 
@@ -504,8 +548,13 @@ int EMSCRIPTEN_KEEPALIVE pgl_poll(struct pollfd fds[], ssize_t nfds, int timeout
 	return nfds;
 }
 
+/*
+* Overrides getc(): when PGlite is active, stdin is always at EOF. This makes the
+* single user mode main loop return immediately to the caller (see pglite_main).
+* When PGlite is not active (ex: postgres spawned by initdb), behave like libc.
+*/
 int pgl_getc(FILE *stream) {
-    if (stream == stdin) {
+    if (is_pglite_active && stream == stdin) {
         return EOF;
     } else {
         return getc(stream);

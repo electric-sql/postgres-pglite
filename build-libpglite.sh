@@ -39,7 +39,10 @@ PGLITE_CFLAGS="$PGLITE_CFLAGS \
 -Dsocket=pgl_socket -Dsetsockopt=pgl_setsockopt -Dgetsockopt=pgl_getsockopt -Dgetsockname=pgl_getsockname \
 -Drecv=pgl_recv -Dsend=pgl_send -Dconnect=pgl_connect \
 -Dpoll=pgl_poll \
--Dshmget=pgl_shmget -Dshmat=pgl_shmat -Dshmdt=pgl_shmdt -Dshmctl=pgl_shmctl"
+-Dshmget=pgl_shmget -Dshmat=pgl_shmat -Dshmdt=pgl_shmdt -Dshmctl=pgl_shmctl \
+-DWAIT_USE_POLL"
+# WAIT_USE_POLL: the frontend "socket" is emulated (see pglitec.c), so epoll cannot be used on it.
+# With this, wait event sets go through poll(), which is overridden by pgl_poll.
 # -Dlongjmp=pgl_longjmp -Dsiglongjmp=pgl_siglongjmp"
 # we don't want to override sigsetjmp and setjmp!
 # -Dsigsetjmp=pgl_sigsetjmp -Dsiglongjmp=pgl_siglongjmp \
@@ -103,8 +106,8 @@ else
 fi
 
 # Step 2: make and install all
-emmake make -j || { echo 'error: make -j' ; exit 21; }
-emmake make install || { echo 'error: emmake install' ; exit 23; }
+make -j || { echo 'error: make -j' ; exit 21; }
+make install || { echo 'error: make install' ; exit 23; }
 
 # # Step 3.1: make ported contrib extensions - do not install
 # emmake make -C contrib/ -j || { echo 'error: make -C contrib/ -j' ; exit 31; }
@@ -148,4 +151,4 @@ emmake make install || { echo 'error: emmake install' ; exit 23; }
 
 # Building pglite itself needs to be the last step because of the PRELOAD_FILES parameter (a list of files and folders) need to be available.
 POSTGRES_PGLITE_FLAGS="$PGLITE_CFLAGS" make -C src/backend/ -j libpglite || { echo 'make OPTFLAGS="" -j -C libpglite' ; exit 61; }
-make -C src/backend/ install-pglite || { echo 'emmake make PORTNAME=emscripten -C src/backend/ install-pglite' ; exit 63; }
+make -C src/backend/ install-libpglite || { echo 'error: make -C src/backend/ install-libpglite' ; exit 63; }

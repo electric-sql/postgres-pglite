@@ -19,7 +19,7 @@ pglite_system_t pglite_system = NULL;
 int pgl_setPGliteActive(int newValue);
 int pgl_setLibPGliteActive(int newValue);
 
-void PostgresMainLoopOnce(void);
+int PostgresMainLoopOnce(void);
 void PostgresMainLongJmp(void);
 void PostgresSendReadyForQueryIfNecessary(void);
 int ProcessStartupPacket(
@@ -45,6 +45,13 @@ void *pgl_set_pipe_fn(void *pipe_fn);
 void pgl_pq_flush(void);
 
 int pglite_main(int argc, char *argv[]);
+
+/* return values of pglite_main / PostgresMainLoopOnce */
+#define PGLITE_EXIT_ALIVE 99 /* backend is up, waiting for frontend messages */
+#define PGLITE_EXIT_DONE 98  /* backend has exited, it cannot be used anymore */
+
+int pgl_has_exited(void);
+int pgl_get_exit_status(void);
 // int fopen(int path, int mode);
 // int fclose(int stream);
 // fflush: (stream: number) => void

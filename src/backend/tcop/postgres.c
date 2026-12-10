@@ -167,6 +167,14 @@ extern bool ignore_till_sync;
 extern bool send_ready_for_query;
 
 #define PGLITE_EXIT_ALIVE 99
+/* returned by PostgresMainLoopOnce when the backend has exited (libpglite) */
+#define PGLITE_EXIT_DONE 98
+
+/* exit handling when hosted as a library, see pglitec.c */
+extern volatile int pgl_hosted;
+extern sigjmp_buf *volatile pgl_exit_jmp;
+
+static int	PostgresMainLoopOnceInternal(void);
 
 extern sigjmp_buf postgresmain_sigjmp_buf;
 sigjmp_buf pglite_sigjmp_buf;
@@ -4630,9 +4638,41 @@ PostgresSendReadyForQueryIfNecessary()
 
 /*
 PostgresMainLoopOnce
+
+Processes one frontend message. Returns 0, or PGLITE_EXIT_ALIVE when the
+frontend is done, or PGLITE_EXIT_DONE when the backend has exited.
 */
 int
-PostgresMainLoopOnce()
+PostgresMainLoopOnce(void)
+{
+	/*
+	 * When hosted as a library, the host calls this directly: make an exit()
+	 * of the backend (ex: proc_exit on Terminate or FATAL) return to the host
+	 * instead of terminating it. See pgl_exit in pglitec.c.
+	 */
+	if (pgl_hosted && pgl_exit_jmp == NULL)
+	{
+		sigjmp_buf	exit_jmp_buf;
+		int			ret;
+
+		if (sigsetjmp(exit_jmp_buf, 1) != 0)
+		{
+			/* pgl_exit already disarmed pgl_exit_jmp */
+			return PGLITE_EXIT_DONE;
+		}
+		pgl_exit_jmp = &exit_jmp_buf;
+
+		ret = PostgresMainLoopOnceInternal();
+
+		pgl_exit_jmp = NULL;
+		return ret;
+	}
+
+	return PostgresMainLoopOnceInternal();
+}
+
+static int
+PostgresMainLoopOnceInternal(void)
 {
 		int			firstchar;
 		StringInfoData input_message;
@@ -4741,7 +4781,7 @@ PostgresMainLoopOnce()
 		 */
 		if (ignore_till_sync && firstchar != EOF)
 #ifdef __PGLITE__
-			return;
+			return 0;
 #else		
 			continue;
 #endif

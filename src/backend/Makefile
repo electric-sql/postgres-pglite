@@ -134,8 +134,13 @@ pglite-libc:
 
 endif
 
-libpglite: $(OBJS)	
-	$(CC) $(CFLAGS) $(POSTGRES_PGLITE_FLAGS) $(call expand_subsys,$^) $(LDFLAGS) $(LIBS) -shared -o $@.so
+# __PGLITE__ native shared library build of the backend
+libpglite: libpglite.so
+
+libpglite.so: $(OBJS)
+	$(CC) $(CFLAGS) $(POSTGRES_PGLITE_FLAGS) $(call expand_subsys,$^) $(LDFLAGS) $(LIBS) -shared -o $@
+
+.PHONY: libpglite
 
 ifeq ($(PORTNAME), cygwin)
 
@@ -248,7 +253,10 @@ generated-parser-sources:
 
 ##########################################################################
 
-install: all installdirs install-bin install-libpglite
+install: all installdirs install-bin
+ifneq ($(PORTNAME), emscripten)
+install: install-libpglite
+endif
 ifeq ($(PORTNAME), cygwin)
 ifeq ($(MAKE_DLL), true)
 	$(INSTALL_DATA) libpostgres.a '$(DESTDIR)$(libdir)/libpostgres.a'
@@ -307,10 +315,11 @@ install-pglite:
 	$(INSTALL_PROGRAM) pglite.data '$(DESTDIR)$(bindir)/pglite.data'
 endif
 
-install-libpglite:
-	$(INSTALL_PROGRAM) libpglite.so '$(DESTDIR)$(bindir)/libpglite.so'
+install-libpglite: libpglite.so
+	$(MKDIR_P) '$(DESTDIR)$(libdir)'
+	$(INSTALL_SHLIB) libpglite.so '$(DESTDIR)$(libdir)/libpglite.so'
 
-.PHONY: install-pglite
+.PHONY: install-pglite install-libpglite
 
 ##########################################################################
 

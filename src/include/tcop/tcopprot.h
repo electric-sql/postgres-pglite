@@ -80,10 +80,22 @@ extern void ProcessClientWriteInterrupt(bool blocked);
 
 extern void process_postgres_switches(int argc, char *argv[],
 									  GucContext ctx, const char **dbname);
+#ifdef __PGLITE__
+/*
+ * In PGlite these functions return to the caller once the frontend is done
+ * (see PGLITE_EXIT_ALIVE in postgres.c), so they must not be declared
+ * noreturn: the compiler emits no code after a call to a noreturn function.
+ */
+extern void PostgresSingleUserMain(int argc, char *argv[],
+								   const char *username);
+extern void PostgresMain(const char *dbname,
+						 const char *username);
+#else
 pg_noreturn extern void PostgresSingleUserMain(int argc, char *argv[],
 											   const char *username);
 pg_noreturn extern void PostgresMain(const char *dbname,
 									 const char *username);
+#endif
 extern void ResetUsage(void);
 extern void ShowUsage(const char *title);
 extern int	check_log_duration(char *msec_str, bool was_logged);

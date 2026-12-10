@@ -63,6 +63,19 @@ static void init_locale(const char *categoryname, int category, const char *loca
 static void help(const char *progname);
 static void check_root(const char *progname);
 
+#ifdef __PGLITE__
+#include <setjmp.h>
+
+#define PGLITE_EXIT_ALIVE 99
+
+extern volatile int is_pglite_active;
+
+/* exit handling when hosted as a library, see pglitec.c */
+extern volatile int pgl_hosted;
+extern sigjmp_buf *volatile pgl_exit_jmp;
+extern volatile int pgl_exit_status;
+#endif
+
 
 /*
  * Any Postgres server process begins execution here.
@@ -222,6 +235,15 @@ main(int argc, char *argv[])
 		case DISPATCH_SINGLE:
 			PostgresSingleUserMain(argc, argv,
 								   strdup(get_user_name_or_exit(progname)));
+#ifdef __PGLITE__
+			/*
+			 * With PGlite active, the single user main loop returns once the
+			 * frontend has no more input; hand control back to the caller of
+			 * main()/pglite_main() and keep the backend alive.
+			 */
+			if (is_pglite_active != 0)
+				return PGLITE_EXIT_ALIVE;
+#endif
 			break;
 		case DISPATCH_POSTMASTER:
 			PostmasterMain(argc, argv);
@@ -515,4 +537,40 @@ __ubsan_default_options(void)
 	return getenv("UBSAN_OPTIONS");
 }
 
-int pglite_main(int argc, char *argv[]) __attribute__((alias("main")));
+#ifdef __PGLITE__
+/*
+ * Entry point for hosts embedding Postgres as a library (libpglite).
+ *
+ * Same as main(), but an exit() of the backend returns here instead of
+ * terminating the host process (see pgl_exit in pglitec.c).
+ *
+ * Returns PGLITE_EXIT_ALIVE if the backend is up and waiting for frontend
+ * messages, otherwise the exit status of the backend (pgl_has_exited() != 0).
+ */
+/*
+ * Local alias: a plain call to main() from a shared library would be resolved
+ * to the main() of the host executable.
+ */
+static int	pglite_backend_main(int argc, char *argv[]) __attribute__((alias("main")));
+
+int
+pglite_main(int argc, char *argv[])
+{
+	sigjmp_buf	exit_jmp_buf;
+	int			ret;
+
+	pgl_hosted = 1;
+
+	if (sigsetjmp(exit_jmp_buf, 1) != 0)
+	{
+		/* the backend called exit(), pgl_exit already disarmed pgl_exit_jmp */
+		return pgl_exit_status;
+	}
+	pgl_exit_jmp = &exit_jmp_buf;
+
+	ret = pglite_backend_main(argc, argv);
+
+	pgl_exit_jmp = NULL;
+	return ret;
+}
+#endif

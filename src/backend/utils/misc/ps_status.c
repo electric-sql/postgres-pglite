@@ -48,7 +48,13 @@ bool		update_process_title = DEFAULT_UPDATE_PROCESS_TITLE;
  *	   don't update ps display
  *	   (This is the default, as it is safest.)
  */
-#if defined(HAVE_SETPROCTITLE_FAST)
+#if defined(__PGLITE__)
+/*
+ * PGlite runs embedded in a host process (ex: libpglite): never touch the
+ * host's argv/environment area or its process title.
+ */
+#define PS_USE_NONE
+#elif defined(HAVE_SETPROCTITLE_FAST)
 #define PS_USE_SETPROCTITLE_FAST
 #elif defined(HAVE_SETPROCTITLE)
 #define PS_USE_SETPROCTITLE
