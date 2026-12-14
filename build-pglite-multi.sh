@@ -14,6 +14,7 @@
 #   pglite-multi.wasm, pglite-multi.js   the server
 #   pglite-multi-fs.tar.gz               the files it needs at /pglite,
 #                                        contrib extensions included
+# and $INSTALL_FOLDER/regress/regress.so, for the regression tests.
 #
 # $INSTALL_PREFIX is expected to point to the installation folder of various
 # libraries built to wasm (see pglite-builder).
@@ -36,6 +37,9 @@ else
     # we shouldn't need to do this, but there's a bug somewhere that prevents a successful build if this is set
     unset DEBUG
 fi
+
+# seen by the Makefiles that differ for this build
+export PGLITE_MULTI=1
 
 # the libc overrides, built WITHOUT the redirections below
 emmake make MULTI=1 CFLAGS="$PGLITE_CFLAGS -DPGLITE_MULTI" -C pglite/src/pglitec -j || { echo 'error: building libpglitec failed' ; exit 6; }
@@ -162,6 +166,26 @@ PGLITE_WITH_PGCRYPTO=1 emmake make PORTNAME=emscripten -C contrib/ dist || { ech
 # the above will also create a file with the imports that each extension needs - we pass these as input in the next step for emscripten to keep alive
 
 # (the other extensions, pglite/other_extensions, are not built for multi-process PGlite yet)
+
+# Step 3.4: the library of C functions used by the regression tests
+# (make installcheck). Not part of the installation: it goes to
+# $INSTALL_FOLDER/regress, for the test run to put in the library directory.
+# What it calls in the server must be exported like for any extension.
+emmake make PORTNAME=emscripten -C src/test/regress regress.so || { echo 'error: emmake make PORTNAME=emscripten -C src/test/regress regress.so' ; exit 34; }
+mkdir -p $INSTALL_FOLDER/regress && cp src/test/regress/regress.so $INSTALL_FOLDER/regress/ || exit 34
+/emsdk/upstream/bin/llvm-nm --undefined-only src/test/regress/regress.o | awk '{print $2}' | sed '/^$/d' | sort -u \
+    > $INSTALL_FOLDER/include/postgresql/emscripten/extension/imports/regress.imports || exit 34
+
+# Step 3.5: the loadable modules of the server itself (encoding conversions,
+# pgoutput, libpqwalreceiver, snowball, plpgsql) are not built like the
+# extensions, so nothing lists what they call in the server. Without this,
+# such a function that nothing else keeps alive is missing when they call it.
+# (libpq is linked into libpqwalreceiver, and into dblink and postgres_fdw.)
+SERVER_MODULE_DIRS="src/backend/utils/mb/conversion_procs src/backend/replication/pgoutput src/backend/replication/libpqwalreceiver src/backend/snowball src/pl/plpgsql/src src/interfaces/libpq"
+find $SERVER_MODULE_DIRS -name '*.o' -exec /emsdk/upstream/bin/llvm-nm --undefined-only {} \; | awk '{print $2}' | sed '/^$/d' | sort -u > /tmp/server-modules.undef.txt
+find $SERVER_MODULE_DIRS -name '*.o' -exec /emsdk/upstream/bin/llvm-nm --defined-only {} \; | awk '$2 ~ /^[TDB]$/ {print $3}' | sed '/^$/d' | sort -u > /tmp/server-modules.defs.txt
+comm -23 /tmp/server-modules.undef.txt /tmp/server-modules.defs.txt \
+    > $INSTALL_FOLDER/include/postgresql/emscripten/extension/imports/server-modules.imports || exit 35
 
 # Step 5: get exported functions
 emmake make PORTNAME=emscripten -j -C src/backend pglite-exported-functions || { echo 'emmake make PORTNAME=emscripten -j -C src/backend pglite-exported-functions' ; exit 51; }
