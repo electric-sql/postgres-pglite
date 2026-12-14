@@ -81,7 +81,26 @@
 #define PGL_FD_PIPE_R		1
 #define PGL_FD_PIPE_W		2
 #define PGL_FD_SOCK			3	/* socket(), maybe listening */
-#define PGL_FD_CONN			4	/* accepted client connection */
+#define PGL_FD_CONN			4	/* accepted connection: the server's end */
+#define PGL_FD_CONN_CLIENT	5	/* connect()ed socket: the client's end */
+
+/* who is at the ends of a connection */
+#define PGL_CONN_SESSION	0	/* client: the frontend (JS); server: a
+								 * process, after accept() */
+#define PGL_CONN_LOCAL		1	/* client: a process that did connect() to
+								 * the socket of this server */
+#define PGL_CONN_REMOTE		2	/* client: a process that did connect() to
+								 * another host; the frontend (JS) is at the
+								 * server's end and relays to a real socket */
+
+/* PglConn.connect_status of a remote connection, set by the frontend */
+#define PGL_CONNECT_PENDING		0
+#define PGL_CONNECT_OK			1
+#define PGL_CONNECT_REFUSED		(-1)
+#define PGL_CONNECT_TIMEDOUT	(-2)
+#define PGL_CONNECT_HOSTUNREACH	(-3)
+#define PGL_CONNECT_NETUNREACH	(-4)
+#define PGL_CONNECT_FAILED		(-5)
 
 #define PGL_FDF_CLOEXEC		1
 #define PGL_FDF_NONBLOCK	2
@@ -132,18 +151,27 @@ typedef struct
 	uint8_t		buf[PGL_PIPE_BUF];
 } PglPipe;
 
+#define PGL_SOCK_ADDR_LEN	112
+
 typedef struct
 {
 	int32_t		used;
 	int32_t		refs;
 	int32_t		listening;
+	/* the address it was bound to: what connect() looks for */
+	int32_t		addrlen;
+	uint8_t		addr[PGL_SOCK_ADDR_LEN];
 } PglSock;
 
 /*
- * A client connection: two byte rings between a client and its backend.
- * The client is the frontend (JS) for sessions. JS: the first 13 words.
+ * A connection: two byte rings between a client and a server, see
+ * PGL_CONN_* for who they can be. JS: the first 16 words.
  * Each ring has one writer and one reader; head and tail are free running
  * byte counters, the position in the ring is (counter & (size - 1)).
+ *
+ * The connection is free again once both ends have closed it. An end that
+ * is JS is the one to free it (it sees the other end close); with a
+ * process at both ends, the last one to close does.
  */
 typedef struct
 {
@@ -156,11 +184,16 @@ typedef struct
 	uint32_t	s2c_tail;		/* 6 written by the server */
 	int32_t		server_idle;	/* 7 1: the server read everything and
 								 * sleeps waiting for more */
-	int32_t		client_wake;	/* 8 changes when the client should look */
+	int32_t		client_wake;	/* 8 changes when the end that is JS should
+								 * look */
 	uint32_t	waiters[2];		/* 9, 10 processes polling the connection */
 	int32_t		server_refs;	/* 11 descriptors open on the server side */
 	int32_t		server_pid;		/* 12 the process that reads the connection:
 								 * the backend, once it has started */
+	int32_t		kind;			/* 13 PGL_CONN_SESSION... */
+	int32_t		client_refs;	/* 14 descriptors open on the client side,
+								 * when the client is a process */
+	int32_t		connect_status; /* 15 PGL_CONNECT_*, remote connections */
 } PglConn;
 
 typedef struct
@@ -257,6 +290,12 @@ extern void pgl_shm_release(PglProc *p);
 extern void pgl_host_spawn(int slot);
 /* terminate the worker of the process in this slot (SIGKILL) */
 extern void pgl_host_kill(int slot);
+/*
+ * Connect to the address (a struct sockaddr) and relay between that socket
+ * and the server's end of this connection. The outcome goes to
+ * PglConn.connect_status.
+ */
+extern void pgl_host_connect(int conn, const void *addr, int addrlen);
 /* post SIGALRM to the process in ms milliseconds (0: cancel) */
 extern void pgl_host_alarm(int slot, int gen, double ms);
 

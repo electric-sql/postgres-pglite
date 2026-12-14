@@ -10,3 +10,15 @@ if (typeof NODEFS !== 'undefined' && NODEFS.node_ops) {
     return entries.includes('.') ? entries : ['.', '..'].concat(entries);
   };
 }
+
+// getaddrinfo() of the glue does not resolve host names: it hands out a
+// made-up address for every name and remembers which name it stands for.
+// connect() gets that address; this gives the name back, for the frontend
+// to connect to (see pgl_host_connect in worker.ts).
+Module['pglLookupAddr'] = function(addr) {
+  try {
+    return typeof DNS !== 'undefined' ? DNS.lookup_addr(addr) : null;
+  } catch (e) {
+    return null;
+  }
+};

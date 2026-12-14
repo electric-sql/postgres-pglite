@@ -178,14 +178,31 @@ mkdir -p $INSTALL_FOLDER/regress && cp src/test/regress/regress.so $INSTALL_FOLD
 
 # Step 3.5: the loadable modules of the server itself (encoding conversions,
 # pgoutput, libpqwalreceiver, snowball, plpgsql) are not built like the
-# extensions, so nothing lists what they call in the server. Without this,
-# such a function that nothing else keeps alive is missing when they call it.
-# (libpq is linked into libpqwalreceiver, and into dblink and postgres_fdw.)
-SERVER_MODULE_DIRS="src/backend/utils/mb/conversion_procs src/backend/replication/pgoutput src/backend/replication/libpqwalreceiver src/backend/snowball src/pl/plpgsql/src src/interfaces/libpq"
-find $SERVER_MODULE_DIRS -name '*.o' -exec /emsdk/upstream/bin/llvm-nm --undefined-only {} \; | awk '{print $2}' | sed '/^$/d' | sort -u > /tmp/server-modules.undef.txt
-find $SERVER_MODULE_DIRS -name '*.o' -exec /emsdk/upstream/bin/llvm-nm --defined-only {} \; | awk '$2 ~ /^[TDB]$/ {print $3}' | sed '/^$/d' | sort -u > /tmp/server-modules.defs.txt
-comm -23 /tmp/server-modules.undef.txt /tmp/server-modules.defs.txt \
-    > $INSTALL_FOLDER/include/postgresql/emscripten/extension/imports/server-modules.imports || exit 35
+# extensions, so nothing lists what they call in the server. And for the
+# extensions that are linked with libpq (dblink, postgres_fdw), the list
+# made from their own object files misses what libpq calls. Without this,
+# such a function that nothing else keeps alive is missing when it is called.
+# Here the list is exact: what the built modules import.
+find src/backend src/pl contrib -name '*.so' | sort > /tmp/server-modules.txt
+${EMSDK_NODE:-node} -e '
+const fs = require("fs")
+const names = new Set()
+for (const file of fs.readFileSync("/tmp/server-modules.txt", "utf8").split("\n").filter(Boolean)) {
+  const module = new WebAssembly.Module(fs.readFileSync(file))
+  // (a module also imports the address of what it defines itself)
+  const own = new Set(WebAssembly.Module.exports(module).map((e) => e.name))
+  for (const i of WebAssembly.Module.imports(module)) {
+    if (own.has(i.name)) continue
+    if (i.module === "GOT.mem" || i.module === "GOT.func" || (i.module === "env" && i.kind === "function")) names.add(i.name)
+  }
+}
+// provided by the JS glue, not by the server
+for (const name of ["setTempRet0", "getTempRet0"]) names.delete(name)
+// Only exist in frontend programs: the frontend libpgcommon refers to them
+// in code that libpq does not run. The server has nothing to give.
+for (const name of ["pg_log_generic", "pg_log_generic_v", "pg_malloc", "pg_malloc0", "pg_malloc_extended", "pg_strdup", "pg_realloc", "pg_free"]) names.delete(name)
+console.log([...names].sort().join("\n"))
+' > $INSTALL_FOLDER/include/postgresql/emscripten/extension/imports/server-modules.imports || exit 35
 
 # Step 5: get exported functions
 emmake make PORTNAME=emscripten -j -C src/backend pglite-exported-functions || { echo 'emmake make PORTNAME=emscripten -j -C src/backend pglite-exported-functions' ; exit 51; }

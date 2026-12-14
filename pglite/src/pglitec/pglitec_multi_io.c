@@ -11,22 +11,28 @@
  *   pipes        the self-pipe of a latch, and the pipe on which children
  *                watch the postmaster (they poll its reading end, which
  *                reports an end of file once the postmaster is gone)
- *   sockets      the listening socket of the postmaster
- *   connections  what accept() returns: a client connection. The client is
- *                the frontend, which queues a connection and exchanges
- *                bytes through two rings in the kernel area (kernel.ts).
+ *   sockets      the listening socket of the postmaster, and a socket
+ *                before it is connected
+ *   connections  two byte rings in the kernel area between a client and a
+ *                server. A process is at the server's end after accept(),
+ *                and at the client's end after connect(). The other end is
+ *                a process too (a backend that connects to this very
+ *                server, as dblink or postgres_fdw do) or the frontend
+ *                (kernel.ts): as the client for sessions, or as the server
+ *                when a process connects to another host, in which case
+ *                the frontend relays to a real socket.
  *
  * Their descriptors are numbers above PGL_FD_BASE kept in the process
  * table, so that a child can inherit the ones of its parent, as after
  * fork(). read(), write(), close(), poll()... send those numbers here and
  * everything else to libc.
  *
- * Outgoing connections (connect()) are refused for now.
- *
  *-------------------------------------------------------------------------
  */
+#define _GNU_SOURCE				/* POLLRDHUP */
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <stdarg.h>
 #include <string.h>
@@ -83,11 +89,28 @@ ring_of(int conn, int s2c)
 									(conn * 2 + s2c) * PGL_RING_SIZE);
 }
 
+#define IS_CONN(f)		((f)->kind == PGL_FD_CONN || (f)->kind == PGL_FD_CONN_CLIENT)
+
+/* Something changed on a connection: whoever is at an end should look */
 static void
 wake_client(PglConn *c)
 {
+	/* an end that is JS */
 	__atomic_fetch_add(&c->client_wake, 1, __ATOMIC_SEQ_CST);
 	__builtin_wasm_memory_atomic_notify(&c->client_wake, 1);
+	/* processes polling it */
+	if (c->waiters[0] | c->waiters[1])
+		pgl_wake_mask(c->waiters);
+}
+
+/* Both ends of a connection between two processes are closed: free it */
+static void
+conn_free_if_done(PglConn *c)
+{
+	if (c->kind == PGL_CONN_LOCAL &&
+		__atomic_load_n(&c->client_closed, __ATOMIC_SEQ_CST) &&
+		__atomic_load_n(&c->server_closed, __ATOMIC_SEQ_CST))
+		__atomic_store_n(&c->state, PGL_CONN_FREE, __ATOMIC_SEQ_CST);
 }
 
 /* One reference to an object goes away. Kernel lock held. */
@@ -123,9 +146,21 @@ kobj_unref(PglFd *f)
 
 				if (__atomic_sub_fetch(&c->server_refs, 1, __ATOMIC_SEQ_CST) <= 0)
 				{
-					/* the client frees the connection when it sees this */
 					__atomic_store_n(&c->server_closed, 1, __ATOMIC_SEQ_CST);
 					wake_client(c);
+					conn_free_if_done(c);
+				}
+				break;
+			}
+		case PGL_FD_CONN_CLIENT:
+			{
+				PglConn    *c = &k->conns[f->idx];
+
+				if (__atomic_sub_fetch(&c->client_refs, 1, __ATOMIC_SEQ_CST) <= 0)
+				{
+					__atomic_store_n(&c->client_closed, 1, __ATOMIC_SEQ_CST);
+					wake_client(c);
+					conn_free_if_done(c);
 				}
 				break;
 			}
@@ -159,6 +194,9 @@ pgl_io_inherit(PglProc *parent, PglProc *child)
 				break;
 			case PGL_FD_CONN:
 				__atomic_add_fetch(&k->conns[f->idx].server_refs, 1, __ATOMIC_SEQ_CST);
+				break;
+			case PGL_FD_CONN_CLIENT:
+				__atomic_add_fetch(&k->conns[f->idx].client_refs, 1, __ATOMIC_SEQ_CST);
 				break;
 		}
 	}
@@ -200,6 +238,7 @@ waiters_of(PglFd *f)
 		case PGL_FD_SOCK:
 			return PGL_K->accept_waiters;
 		case PGL_FD_CONN:
+		case PGL_FD_CONN_CLIENT:
 			return PGL_K->conns[f->idx].waiters;
 	}
 	return NULL;
@@ -262,7 +301,33 @@ kfd_revents(PglFd *f, short events)
 					revents |= POLLIN;
 				else if (closed)
 					revents |= POLLIN | POLLHUP;	/* an end of file to read */
+				if (closed)
+					revents |= POLLRDHUP;	/* even with bytes left to read */
 				if (closed || load(&c->s2c_tail) - load(&c->s2c_head) < PGL_RING_SIZE)
+					revents |= POLLOUT;
+				break;
+			}
+		case PGL_FD_CONN_CLIENT:
+			{
+				PglConn    *c = &k->conns[f->idx];
+				int			closed = __atomic_load_n(&c->server_closed, __ATOMIC_SEQ_CST);
+				int			status = __atomic_load_n(&c->connect_status, __ATOMIC_SEQ_CST);
+
+				if (status == PGL_CONNECT_PENDING)
+					break;			/* not connected yet: nothing to report */
+				if (status < 0)
+				{
+					/* failed: the reason is in SO_ERROR */
+					revents |= POLLOUT | POLLERR;
+					break;
+				}
+				if (load(&c->s2c_head) != load(&c->s2c_tail))
+					revents |= POLLIN;
+				else if (closed)
+					revents |= POLLIN | POLLHUP;
+				if (closed)
+					revents |= POLLRDHUP;
+				if (closed || load(&c->c2s_tail) - load(&c->c2s_head) < PGL_RING_SIZE)
 					revents |= POLLOUT;
 				break;
 			}
@@ -490,16 +555,53 @@ pipe_write(int fd, PglFd *f, const void *buf, size_t count)
 	}
 }
 
-/* ---------- client connections ---------- */
+/* ---------- connections ---------- */
 
+static int
+connect_errno(int status)
+{
+	switch (status)
+	{
+		case PGL_CONNECT_PENDING:
+			return ENOTCONN;
+		case PGL_CONNECT_REFUSED:
+			return ECONNREFUSED;
+		case PGL_CONNECT_TIMEDOUT:
+			return ETIMEDOUT;
+		case PGL_CONNECT_HOSTUNREACH:
+			return EHOSTUNREACH;
+		case PGL_CONNECT_NETUNREACH:
+			return ENETUNREACH;
+	}
+	return status < 0 ? ECONNREFUSED : 0;
+}
+
+/*
+ * The server reads the ring of the client (0) and writes its own (1); the
+ * client does the opposite.
+ */
 static ssize_t
 conn_recv(int fd, PglFd *f, void *buf, size_t count)
 {
 	PglConn    *c = &PGL_K->conns[f->idx];
-	uint8_t    *ring = ring_of(f->idx, 0);
+	int			client = f->kind == PGL_FD_CONN_CLIENT;
+	uint8_t    *ring = ring_of(f->idx, client);
+	uint32_t   *headp = client ? &c->s2c_head : &c->c2s_head;
+	uint32_t   *tailp = client ? &c->s2c_tail : &c->c2s_tail;
+	int32_t    *peer_closed = client ? &c->server_closed : &c->client_closed;
 
+	if (client)
+	{
+		int			status = __atomic_load_n(&c->connect_status, __ATOMIC_SEQ_CST);
+
+		if (status != PGL_CONNECT_OK)
+		{
+			errno = connect_errno(status);
+			return -1;
+		}
+	}
 	/* the client can tell which process serves it */
-	if (load((uint32_t *) &c->server_pid) != (uint32_t) pgl_me->pid)
+	else if (load((uint32_t *) &c->server_pid) != (uint32_t) pgl_me->pid)
 	{
 		__atomic_store_n(&c->server_pid, pgl_me->pid, __ATOMIC_SEQ_CST);
 		wake_client(c);
@@ -507,8 +609,8 @@ conn_recv(int fd, PglFd *f, void *buf, size_t count)
 
 	for (;;)
 	{
-		uint32_t	head = load(&c->c2s_head);
-		uint32_t	avail = load(&c->c2s_tail) - head;
+		uint32_t	head = load(headp);
+		uint32_t	avail = load(tailp) - head;
 
 		if (avail > 0)
 		{
@@ -517,14 +619,15 @@ conn_recv(int fd, PglFd *f, void *buf, size_t count)
 			size_t		first = n < PGL_RING_SIZE - pos ? n : PGL_RING_SIZE - pos;
 
 			/* not idle anymore: must be set before the bytes are taken */
-			__atomic_store_n(&c->server_idle, 0, __ATOMIC_SEQ_CST);
+			if (!client)
+				__atomic_store_n(&c->server_idle, 0, __ATOMIC_SEQ_CST);
 			memcpy(buf, ring + pos, first);
 			memcpy((uint8_t *) buf + first, ring, n - first);
-			__atomic_store_n(&c->c2s_head, head + n, __ATOMIC_SEQ_CST);
+			__atomic_store_n(headp, head + n, __ATOMIC_SEQ_CST);
 			wake_client(c);		/* there is room in the ring again */
 			return n;
 		}
-		if (__atomic_load_n(&c->client_closed, __ATOMIC_SEQ_CST))
+		if (__atomic_load_n(peer_closed, __ATOMIC_SEQ_CST))
 			return 0;			/* end of file */
 		if (f->flags & PGL_FDF_NONBLOCK)
 		{
@@ -540,14 +643,29 @@ static ssize_t
 conn_send(int fd, PglFd *f, const void *buf, size_t count)
 {
 	PglConn    *c = &PGL_K->conns[f->idx];
-	uint8_t    *ring = ring_of(f->idx, 1);
+	int			client = f->kind == PGL_FD_CONN_CLIENT;
+	uint8_t    *ring = ring_of(f->idx, !client);
+	uint32_t   *headp = client ? &c->c2s_head : &c->s2c_head;
+	uint32_t   *tailp = client ? &c->c2s_tail : &c->s2c_tail;
+	int32_t    *peer_closed = client ? &c->server_closed : &c->client_closed;
+
+	if (client)
+	{
+		int			status = __atomic_load_n(&c->connect_status, __ATOMIC_SEQ_CST);
+
+		if (status != PGL_CONNECT_OK)
+		{
+			errno = connect_errno(status);
+			return -1;
+		}
+	}
 
 	for (;;)
 	{
-		uint32_t	tail = load(&c->s2c_tail);
-		uint32_t	space = PGL_RING_SIZE - (tail - load(&c->s2c_head));
+		uint32_t	tail = load(tailp);
+		uint32_t	space = PGL_RING_SIZE - (tail - load(headp));
 
-		if (__atomic_load_n(&c->client_closed, __ATOMIC_SEQ_CST))
+		if (__atomic_load_n(peer_closed, __ATOMIC_SEQ_CST))
 		{
 			errno = EPIPE;
 			return -1;
@@ -560,7 +678,7 @@ conn_send(int fd, PglFd *f, const void *buf, size_t count)
 
 			memcpy(ring + pos, buf, first);
 			memcpy(ring, (const uint8_t *) buf + first, n - first);
-			__atomic_store_n(&c->s2c_tail, tail + n, __ATOMIC_SEQ_CST);
+			__atomic_store_n(tailp, tail + n, __ATOMIC_SEQ_CST);
 			wake_client(c);
 			return n;
 		}
@@ -597,6 +715,7 @@ read(int fd, void *buf, size_t count)
 		case PGL_FD_PIPE_R:
 			return pipe_read(fd, f, buf, count);
 		case PGL_FD_CONN:
+		case PGL_FD_CONN_CLIENT:
 			return conn_recv(fd, f, buf, count);
 	}
 	errno = EBADF;
@@ -618,6 +737,7 @@ write(int fd, const void *buf, size_t count)
 		case PGL_FD_PIPE_W:
 			return pipe_write(fd, f, buf, count);
 		case PGL_FD_CONN:
+		case PGL_FD_CONN_CLIENT:
 			return conn_send(fd, f, buf, count);
 	}
 	errno = EBADF;
@@ -630,9 +750,9 @@ pgl_recv(int fd, void *buf, size_t n, int flags)
 	PglFd	   *f = kfd(fd);
 
 	(void) flags;
-	if (!f || f->kind != PGL_FD_CONN)
+	if (!f || !IS_CONN(f))
 	{
-		errno = ENOTSOCK;
+		errno = f ? ENOTCONN : ENOTSOCK;
 		return -1;
 	}
 	return conn_recv(fd, f, buf, n);
@@ -644,9 +764,9 @@ pgl_send(int fd, const void *buf, size_t n, int flags)
 	PglFd	   *f = kfd(fd);
 
 	(void) flags;
-	if (!f || f->kind != PGL_FD_CONN)
+	if (!f || !IS_CONN(f))
 	{
-		errno = ENOTSOCK;
+		errno = f ? ENOTCONN : ENOTSOCK;
 		return -1;
 	}
 	return conn_send(fd, f, buf, n);
@@ -727,6 +847,7 @@ pgl_socket(int domain, int type, int protocol)
 			k->socks[i].used = 1;
 			k->socks[i].refs = 1;
 			k->socks[i].listening = 0;
+			k->socks[i].addrlen = 0;
 			fd = kfd_new(PGL_FD_SOCK, i);
 			if (fd < 0)
 				k->socks[i].used = 0;
@@ -750,16 +871,28 @@ pgl_socket(int domain, int type, int protocol)
 	return -1;
 }
 
+/* The address is kept: it is what connect() looks for */
 int
 pgl_bind(int fd, const struct sockaddr *addr, socklen_t len)
 {
-	(void) addr;
-	(void) len;
-	if (!kfd(fd))
+	PglFd	   *f = kfd(fd);
+	PglSock    *sock;
+
+	if (!f || f->kind != PGL_FD_SOCK)
 	{
 		errno = EBADF;
 		return -1;
 	}
+	if (!addr || len > PGL_SOCK_ADDR_LEN)
+	{
+		errno = EINVAL;
+		return -1;
+	}
+	sock = &PGL_K->socks[f->idx];
+	pgl_klock();
+	memcpy(sock->addr, addr, len);
+	sock->addrlen = len;
+	pgl_kunlock();
 	return 0;
 }
 
@@ -823,9 +956,13 @@ pgl_accept(int fd, struct sockaddr *addr, socklen_t *len)
 				pgl_kunlock();
 				if (cfd < 0)
 				{
+					pgl_klock();
 					__atomic_store_n(&c->server_refs, 0, __ATOMIC_SEQ_CST);
 					__atomic_store_n(&c->server_closed, 1, __ATOMIC_SEQ_CST);
 					wake_client(c);
+					conn_free_if_done(c);
+					pgl_kunlock();
+					errno = EMFILE;
 					return -1;
 				}
 				fill_local_addr(addr, len);
@@ -842,14 +979,125 @@ pgl_accept(int fd, struct sockaddr *addr, socklen_t *len)
 	}
 }
 
+/*
+ * connect(): the socket becomes the client's end of a new connection.
+ *
+ * - To a Unix-domain address: the server is this server, if it listens on
+ *   that address. The connection is queued for its accept(), as the ones
+ *   of the frontend are.
+ * - To an Internet address: the frontend opens a real socket and relays
+ *   (pgl_host_connect()). As with a real non-blocking socket, the outcome
+ *   comes later: poll() reports the socket writable, SO_ERROR tells.
+ */
 int
 pgl_connect(int fd, const struct sockaddr *addr, socklen_t len)
 {
-	(void) fd;
-	(void) addr;
-	(void) len;
-	errno = ECONNREFUSED;
-	return -1;
+	PglKernel  *k = PGL_K;
+	PglFd	   *f = kfd(fd);
+	PglConn    *c = NULL;
+	int			idx = -1;
+	int			local;
+
+	if (!f)
+	{
+		errno = EBADF;
+		return -1;
+	}
+	if (f->kind == PGL_FD_CONN_CLIENT)
+	{
+		int			status = __atomic_load_n(&k->conns[f->idx].connect_status, __ATOMIC_SEQ_CST);
+
+		errno = status == PGL_CONNECT_OK ? EISCONN :
+			status == PGL_CONNECT_PENDING ? EALREADY : connect_errno(status);
+		return -1;
+	}
+	if (f->kind != PGL_FD_SOCK || !addr || len < sizeof(sa_family_t))
+	{
+		errno = EINVAL;
+		return -1;
+	}
+	local = addr->sa_family == AF_UNIX;
+	if (!local && addr->sa_family != AF_INET && addr->sa_family != AF_INET6)
+	{
+		errno = EAFNOSUPPORT;
+		return -1;
+	}
+
+	pgl_klock();
+	if (local)
+	{
+		int			found = 0;
+
+		for (int i = 0; i < PGL_MAX_SOCKS && !found; i++)
+			found = k->socks[i].used && k->socks[i].listening &&
+				k->socks[i].addrlen == (int32_t) len &&
+				memcmp(k->socks[i].addr, addr, len) == 0;
+		if (!found)
+		{
+			pgl_kunlock();
+			errno = ECONNREFUSED;
+			return -1;
+		}
+	}
+	for (int i = 0; i < PGL_MAX_CONNS; i++)
+	{
+		int32_t		expected = PGL_CONN_FREE;
+
+		/* (the frontend takes connections the same way, without the lock) */
+		if (__atomic_compare_exchange_n(&k->conns[i].state, &expected, PGL_CONN_SETUP, 0,
+										__ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+		{
+			idx = i;
+			break;
+		}
+	}
+	if (idx < 0)
+	{
+		pgl_kunlock();
+		errno = local ? EAGAIN : ENOBUFS;
+		return -1;
+	}
+	c = &k->conns[idx];
+	memset((char *) c + sizeof(c->state), 0, sizeof(*c) - sizeof(c->state));
+	c->kind = local ? PGL_CONN_LOCAL : PGL_CONN_REMOTE;
+	c->client_refs = 1;
+	c->connect_status = local ? PGL_CONNECT_OK : PGL_CONNECT_PENDING;
+
+	/* the socket is now that connection */
+	if (--k->socks[f->idx].refs <= 0)
+		k->socks[f->idx].used = 0;
+	f->kind = PGL_FD_CONN_CLIENT;
+	f->idx = idx;
+	pgl_kunlock();
+
+	if (local)
+	{
+		__atomic_store_n(&c->state, PGL_CONN_PENDING, __ATOMIC_SEQ_CST);
+		pgl_wake_mask(k->accept_waiters);
+		return 0;
+	}
+
+	__atomic_store_n(&c->state, PGL_CONN_OPEN, __ATOMIC_SEQ_CST);
+	pgl_host_connect(idx, addr, len);
+	if (f->flags & PGL_FDF_NONBLOCK)
+	{
+		errno = EINPROGRESS;
+		return -1;
+	}
+	for (;;)
+	{
+		int			status = __atomic_load_n(&c->connect_status, __ATOMIC_SEQ_CST);
+
+		if (status == PGL_CONNECT_OK)
+			return 0;
+		if (status != PGL_CONNECT_PENDING)
+		{
+			errno = connect_errno(status);
+			return -1;
+		}
+		if (kfd_wait(fd, POLLOUT) < 0)
+			return -1;			/* EINTR; the attempt goes on */
+	}
 }
 
 int
@@ -883,12 +1131,20 @@ int
 pgl_getsockopt(int fd, int level, int optname, void *restrict optval,
 			   socklen_t *restrict optlen)
 {
-	(void) fd;
-	(void) level;
-	(void) optname;
+	PglFd	   *f = kfd(fd);
+	int			value = 0;
+
+	/* how a non-blocking connect() ended */
+	if (f && f->kind == PGL_FD_CONN_CLIENT && level == SOL_SOCKET && optname == SO_ERROR)
+	{
+		int			status = __atomic_load_n(&PGL_K->conns[f->idx].connect_status, __ATOMIC_SEQ_CST);
+
+		if (status < 0)
+			value = connect_errno(status);
+	}
 	if (optval && optlen && *optlen >= sizeof(int))
 	{
-		*(int *) optval = 0;
+		*(int *) optval = value;
 		*optlen = sizeof(int);
 	}
 	return 0;

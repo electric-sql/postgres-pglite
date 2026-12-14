@@ -5,7 +5,12 @@ OBJS = \
 	$(WIN32RES) \
 	dblink.o
 PG_CPPFLAGS = -I$(libpq_srcdir)
+ifdef PGLITE_MULTI
+# see src/backend/replication/libpqwalreceiver/Makefile
+SHLIB_LINK_INTERNAL = $(libpq_pgport_shlib)
+else
 SHLIB_LINK_INTERNAL = $(libpq)
+endif
 
 EXTENSION = dblink
 DATA = dblink--1.2.sql dblink--1.1--1.2.sql dblink--1.0--1.1.sql

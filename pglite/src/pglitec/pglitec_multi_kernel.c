@@ -49,7 +49,7 @@
 #define INITIAL_DIRTY		(24u * 1024 * 1024)
 
 _Static_assert(offsetof(PglProc, done) == 11 * 4, "PglProc: JS part moved");
-_Static_assert(offsetof(PglConn, server_pid) == 12 * 4, "PglConn: JS part moved");
+_Static_assert(offsetof(PglConn, connect_status) == 15 * 4, "PglConn: JS part moved");
 _Static_assert(offsetof(PglKernel, reserved) == 22 * 4, "PglKernel: JS part moved");
 
 PglProc    *pgl_me = NULL;
