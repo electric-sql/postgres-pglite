@@ -1,0 +1,219 @@
+#!/bin/bash
+
+### NOTES ###
+# Builds multi-process PGlite: Postgres with a postmaster, where every process
+# runs in a worker of its own and all of them share one WebAssembly.Memory.
+# See pglite/src/pglitec/pglitec_multi.h for how that works.
+#
+# This is a separate build from the single-process one (build-pglite.sh): the
+# objects are compiled for shared memory, with EXEC_BACKEND and with more libc
+# calls redirected. It must therefore run in a source tree of its own; use
+# build-multi-with-docker.sh, which prepares one.
+#
+# Produces, in $INSTALL_FOLDER/bin:
+#   pglite-multi.wasm, pglite-multi.js   the server
+#   pglite-multi-fs.tar.gz               the files it needs at /pglite,
+#                                        contrib extensions included
+#
+# $INSTALL_PREFIX is expected to point to the installation folder of various
+# libraries built to wasm (see pglite-builder).
+#############
+
+emcc --clear-cache
+
+# final output folder
+INSTALL_FOLDER=${INSTALL_FOLDER:-"/pglite"}
+
+# -sSHARED_MEMORY=1: all processes live in one shared WebAssembly.Memory
+PGLITE_CFLAGS="-sSHARED_MEMORY=1 -m32 -sWASM_BIGINT -fpic -sENVIRONMENT=node,web,worker -sSUPPORT_LONGJMP=emscripten -Wno-declaration-after-statement -Wno-macro-redefined -Wno-unused-function -Wno-missing-prototypes -Wno-incompatible-pointer-types"
+if [ "$DEBUG" = true ]
+then
+    echo "pglite-multi: building debug version."
+    PGLITE_CFLAGS="$PGLITE_CFLAGS -g -gsource-map --no-wasm-opt"
+else
+    echo "pglite-multi: building release version."
+    PGLITE_CFLAGS="$PGLITE_CFLAGS -O2"
+    # we shouldn't need to do this, but there's a bug somewhere that prevents a successful build if this is set
+    unset DEBUG
+fi
+
+# the libc overrides, built WITHOUT the redirections below
+emmake make MULTI=1 CFLAGS="$PGLITE_CFLAGS -DPGLITE_MULTI" -C pglite/src/pglitec -j || { echo 'error: building libpglitec failed' ; exit 6; }
+
+# The first block is the same as in build-pglite.sh. The second one is what
+# several processes need: see pglitec_multi_*.c for each of these functions.
+# EXEC_BACKEND: a child of the postmaster is a fresh instance of the program,
+# not a copy of the postmaster (there is no fork()).
+PGLITE_CFLAGS="$PGLITE_CFLAGS \
+-D__PGLITE__ \
+-Dsystem=pgl_system -Dpopen=pgl_popen -Dpclose=pgl_pclose \
+-Dgeteuid=pgl_geteuid -Dgetuid=pgl_getuid -Dgetpwuid=pgl_getpwuid \
+-Dexit=pgl_exit \
+-Dmunmap=pgl_munmap \
+-Dfcntl=pgl_fcntl \
+-Datexit=pgl_atexit \
+-Dsetsockopt=pgl_setsockopt -Dgetsockopt=pgl_getsockopt -Dgetsockname=pgl_getsockname \
+-Drecv=pgl_recv -Dsend=pgl_send -Dconnect=pgl_connect \
+-Dpoll=pgl_poll \
+-Dshmget=pgl_shmget -Dshmat=pgl_shmat -Dshmdt=pgl_shmdt -Dshmctl=pgl_shmctl \
+-Dlongjmp=pgl_longjmp -Dsiglongjmp=pgl_siglongjmp \
+-D__PGLITE_MULTI__ -DEXEC_BACKEND \
+-D_exit=pgl__exit \
+-Dkill=pgl_kill -Dsigaction=pgl_sigaction -Dsigprocmask=pgl_sigprocmask \
+-Dwaitpid=pgl_waitpid -Dgetpid=pgl_getpid -Dgetppid=pgl_getppid -Dsetsid=pgl_setsid \
+-Dpipe=pgl_pipe -Dclose=pgl_close \
+-Dsocket=pgl_socket -Dbind=pgl_bind -Dlisten=pgl_listen -Daccept=pgl_accept -Dgetpeername=pgl_getpeername"
+
+echo "pglite-multi: PGLITE_CFLAGS=$PGLITE_CFLAGS"
+
+# run ./configure only if config.status is older than this file
+REF_FILE="build-pglite-multi.sh"
+CONFIG_STATUS="config.status"
+RUN_CONFIGURE=false
+
+if [ ! -f "$CONFIG_STATUS" ]; then
+    echo "$CONFIG_STATUS does not exist, need to run ./configure"
+    RUN_CONFIGURE=true
+elif [ "$REF_FILE" -nt "$CONFIG_STATUS" ]; then
+    echo "$CONFIG_STATUS is older than $REF_FILE. Need to run ./configure."
+    RUN_CONFIGURE=true
+else
+    echo "$CONFIG_STATUS exists and is newer than $REF_FILE. ./configure will NOT be run."
+fi
+
+# --no-check-features: the libraries of the builder image (ICU, libxml2...)
+# are compiled without the 'atomics' feature, which the linker refuses to
+# mix with a shared memory because such code is not safe to run in several
+# threads at once. Here it is safe: every process is one thread, and what
+# processes share (Postgres' shared memory) is only touched by Postgres'
+# own code, which is compiled with atomics.
+PGLITE_LDFLAGS="-sWASM_BIGINT -sUSE_PTHREADS=0 -sSHARED_MEMORY=1 -Wl,--no-check-features"
+PGLITE_LDFLAGS_SL="-shared -sSIDE_MODULE=1 -sSHARED_MEMORY=1 -Wl,--no-check-features -Wno-unused-function"
+
+# The memory is created by the frontend at its full size and never grows
+# (growing would detach the views every process has on it), hence no
+# ALLOW_MEMORY_GROWTH here. 4 GB less one page is the most a 32-bit memory
+# can have with sizes that still fit in 32 bits.
+PGLITE_MEMORY_SIZE=4294901760
+
+EXPORTED_RUNTIME_METHODS="addFunction,removeFunction,FS,MEMFS,PROXYFS,callMain,ENV,UTF8ToString,stringToNewUTF8,stringToUTF8OnStack"
+PGLITE_LDFLAGS_EX="\
+-sINITIAL_MEMORY=64MB \
+-sWASM_BIGINT \
+-sSUPPORT_LONGJMP=emscripten \
+-sFORCE_FILESYSTEM=1 \
+-sUSE_PTHREADS=0 \
+-sSHARED_MEMORY=1 \
+-sEXIT_RUNTIME=1 -sENVIRONMENT=node,web,worker \
+-sMAIN_MODULE=2 -sMODULARIZE=1 -sEXPORT_ES6=1 \
+-sEXPORT_NAME=Module -sALLOW_TABLE_GROWTH \
+-sERROR_ON_UNDEFINED_SYMBOLS=0 \
+-sEXPORTED_RUNTIME_METHODS=$EXPORTED_RUNTIME_METHODS \
+-sINVOKE_RUN=0 \
+-sEXPORTED_FUNCTIONS=_main,_fgets,_fputs,_pclose,_fopen,_fclose,_fflush,___errno_location,_strerror \
+$(pwd)/pglite/src/pglitec/libpglitec.a \
+-lproxyfs.js"
+
+CONFIGURE_PARAMS="\
+ac_cv_exeext=.js \
+--host wasm32-unknown-linux-gnu \
+--disable-spinlocks \
+--without-llvm  \
+--without-pam \
+--disable-largefile \
+--with-openssl=no \
+--without-readline \
+--with-icu \
+--with-includes=$INSTALL_PREFIX/include:$INSTALL_PREFIX/include/libxml2 \
+--with-libraries=$INSTALL_PREFIX/lib \
+--with-uuid=ossp \
+--with-zlib \
+--with-libxml \
+--with-libxslt \
+--with-template=emscripten \
+--prefix=$INSTALL_FOLDER"
+
+# Step 1: configure the project
+if [ "$RUN_CONFIGURE" = true ]; then
+    LDFLAGS=$PGLITE_LDFLAGS \
+    LDFLAGS_SL=$PGLITE_LDFLAGS_SL \
+    LDFLAGS_EX=$PGLITE_LDFLAGS_EX \
+    ICU_CFLAGS="-I/install/libs/include" \
+    ICU_LIBS="-L/install/libs/lib -licui18n -licuuc -licudata" \
+    CFLAGS=${PGLITE_CFLAGS} emconfigure ./configure $CONFIGURE_PARAMS || { echo 'error: emconfigure failed' ; exit 11; }
+else
+    echo "Warning: configure has not been run because RUN_CONFIGURE=${RUN_CONFIGURE}"
+fi
+
+# Step 2: make and install all
+emmake make PORTNAME=emscripten -j || { echo 'error: emmake make PORTNAME=emscripten -j' ; exit 21; }
+emmake make PORTNAME=emscripten install || { echo 'error: emmake make PORTNAME=emscripten install' ; exit 23; }
+
+# Step 3.1: make ported contrib extensions - do not install
+emmake make PORTNAME=emscripten -C contrib/ -j || { echo 'error: emmake make PORTNAME=emscripten -C contrib/ -j' ; exit 31; }
+
+# Step 3.2 pgcrypto - special case
+export PGLITE_CFLAGS
+export PGLITE_LDFLAGS_SL_EXTRA="-sSHARED_MEMORY=1 -Wl,--no-check-features"
+cd ./pglite && ./build-pgcrypto.sh && cd ../
+
+# Step 3.3: make dist contrib extensions - this will create an archive for each extension
+PGLITE_WITH_PGCRYPTO=1 emmake make PORTNAME=emscripten -C contrib/ dist || { echo 'error: emmake make PORTNAME=emscripten -C contrib/ dist' ; exit 32; }
+# the above will also create a file with the imports that each extension needs - we pass these as input in the next step for emscripten to keep alive
+
+# (the other extensions, pglite/other_extensions, are not built for multi-process PGlite yet)
+
+# Step 5: get exported functions
+emmake make PORTNAME=emscripten -j -C src/backend pglite-exported-functions || { echo 'emmake make PORTNAME=emscripten -j -C src/backend pglite-exported-functions' ; exit 51; }
+
+# Step 5.1: ProcessInterrupts is wrapped (-Wl,--wrap, see pglitec_multi_signal.c),
+# which leaves no symbol of that name to export. The extensions call it too
+# (CHECK_FOR_INTERRUPTS): export the wrapper, the frontend gives it to them
+# under the name they ask for.
+sed -i 's/^_ProcessInterrupts$/___wrap_ProcessInterrupts/' /install/pglite/exported_functions.txt
+
+# Step 6: make and install pglite
+PGROOT=$INSTALL_FOLDER
+
+PGLITE_EXPORTED_RUNTIME_METHODS="MEMFS,FS,PROXYFS,setValue,getValue,UTF8ToString,stringToNewUTF8,stringToUTF8OnStack,addFunction,removeFunction,callMain,ENV,GOT"
+
+# No --preload-file here: every process would load its own copy of the files
+# in memory. They are packed in an archive instead (step 7) that the frontend
+# unpacks on disk once, for all processes to mount.
+# -sDYLINK_DEBUG=2 use this for debugging missing exported symbols (ex when an extension calls a pgcore function that hasn't been exported)
+POSTGRES_PGLITE_FLAGS="\
+-sSTACK_SIZE=8MB \
+-sINITIAL_MEMORY=$PGLITE_MEMORY_SIZE \
+-sIMPORTED_MEMORY=1 \
+-sSHARED_MEMORY=1 \
+-sEXPORTED_RUNTIME_METHODS=$PGLITE_EXPORTED_RUNTIME_METHODS \
+-sEXPORTED_FUNCTIONS=@/install/pglite/exported_functions.txt \
+-lnodefs.js \
+-Wl,--wrap=find_other_exec -Wl,--wrap=sbrk -Wl,--wrap=ProcessInterrupts \
+-Wl,--wrap=sem_init -Wl,--wrap=sem_destroy -Wl,--wrap=sem_wait -Wl,--wrap=sem_trywait -Wl,--wrap=sem_post \
+--post-js $(pwd)/pglite/src/js/post-js-multi.js"
+
+# src/backend links the server under the name "pglite"
+POSTGRES_PGLITE_FLAGS="$PGLITE_CFLAGS $POSTGRES_PGLITE_FLAGS" emmake make PORTNAME=emscripten -C src/backend/ -j pglite || { echo 'emmake make PORTNAME=emscripten -j -C src/backend pglite' ; exit 61; }
+cp src/backend/pglite.wasm $PGROOT/bin/pglite-multi.wasm || exit 62
+cp src/backend/pglite.js $PGROOT/bin/pglite-multi.js || exit 62
+if [ -f src/backend/pglite.wasm.map ]; then cp src/backend/pglite.wasm.map $PGROOT/bin/pglite-multi.wasm.map; fi
+
+# Step 7: the files the server needs at /pglite
+FSROOT=$(mktemp -d)
+mkdir -p $FSROOT/bin $FSROOT/share $FSROOT/lib
+cp pglite/static/empty $FSROOT/bin/postgres && chmod 755 $FSROOT/bin/postgres
+cp pglite/static/empty $FSROOT/bin/initdb && chmod 755 $FSROOT/bin/initdb
+cp pglite/static/empty $FSROOT/pgstdin
+cp pglite/static/empty $FSROOT/pgstdout
+cp pglite/static/password $FSROOT/password
+cp pglite/static/locale-a $FSROOT/locale-a
+cp -r pglite/static/minimal-icu/76.1 $FSROOT/icu
+cp -r $PGROOT/share/postgresql $FSROOT/share/postgresql
+cp -r $PGROOT/lib/postgresql $FSROOT/lib/postgresql
+# with all the contrib extensions: CREATE EXTENSION finds them there
+for ext in $PGROOT/extensions/*.tar.gz; do
+    tar -xzf $ext -C $FSROOT || { echo "error: unpacking $ext" ; exit 71; }
+done
+tar -czf $PGROOT/bin/pglite-multi-fs.tar.gz -C $FSROOT . || { echo 'error: packing the file system' ; exit 71; }
+rm -rf $FSROOT

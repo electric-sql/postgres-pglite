@@ -53,3 +53,6 @@ lib*.pc
 dist
 *.defs.txt
 *.undef.txt
+build-multi
+dist-multi
+!pglite/src/js/*.js
