@@ -292,7 +292,7 @@ PGSemaphoreCreate(void)
 void
 PGSemaphoreReset(PGSemaphore sema)
 {
-#ifdef __PGLITE__
+#if defined(__PGLITE__) && !defined(__PGLITE_MULTI__)
     sem_trywait(PG_SEM_REF(sema));
     return;
 #else	

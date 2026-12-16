@@ -17,7 +17,14 @@ override CPPFLAGS := -I$(srcdir) -I$(libpq_srcdir) $(CPPFLAGS)
 OBJS = \
 	$(WIN32RES) \
 	libpqwalreceiver.o
+ifdef PGLITE_MULTI
+# libpq is a static library in this build: link what it needs of the
+# frontend's libpgcommon and libpgport with it, as a native libpq.so has it.
+# Otherwise libpq ends up calling the backend's functions of the same names.
+SHLIB_LINK_INTERNAL = $(libpq_pgport_shlib)
+else
 SHLIB_LINK_INTERNAL = $(libpq)
+endif
 SHLIB_LINK = $(filter -lintl, $(LIBS))
 SHLIB_PREREQS = submake-libpq
 PGFILEDESC = "libpqwalreceiver - receive WAL during streaming replication"

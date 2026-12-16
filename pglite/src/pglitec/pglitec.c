@@ -216,8 +216,16 @@ FILE* pgl_stdout = NULL;
 /*
 * we override exit() to make sure we cleanup the stdin/stdout file descriptors
 */
+#ifdef PGLITE_MULTI
+/* multi-process build: the process leaves the process table, see pglitec_multi_kernel.c */
+extern void pgl_multi_exit(int status);
+#endif
+
 void EMSCRIPTEN_KEEPALIVE
 pgl_exit(int status) {
+#ifdef PGLITE_MULTI
+    pgl_multi_exit(status);
+#endif
     if (pgl_stdin != NULL) {
         fclose(pgl_stdin);
         pgl_stdin = NULL;
@@ -249,6 +257,13 @@ pgl_freopen(const char *pathname, const char *mode, int streamid) {
     }
     return NULL;
 }
+
+/*
+* What follows emulates shared memory, sockets and poll() for ONE process.
+* The multi-process build has its own versions, shared by all processes:
+* see pglitec_multi_kernel.c and pglitec_multi_io.c.
+*/
+#ifndef PGLITE_MULTI
 
 // ============ SHM ===============
 
@@ -377,6 +392,8 @@ pgl_shmctl(int shmid, int cmd, struct shmid_ds *buf) {
     return -1;
 }
 
+#endif /* !PGLITE_MULTI */
+
 /* ========== MMAP/MUNMAP ==========
  * Dummy munmap implementation for emscripten.
  * Emscripten's munmap can corrupt unrelated files in MEMFS,
@@ -397,9 +414,11 @@ pgl_munmap(void *addr, size_t length) {
 * we emulate a socket by overriding the following libc functions.
 */
 
+#ifndef PGLITE_MULTI
 int pgl_socket(int domain, int type, int protocol) {
     return 10;
 }
+#endif
 
 /* 
 * read FROM JS
@@ -422,6 +441,8 @@ pgl_set_rw_cbs(pgl_read_t read_cb, pgl_write_t write_cb) {
     pgl_read = read_cb;
     pgl_write = write_cb;
 }
+
+#ifndef PGLITE_MULTI
 
 int EMSCRIPTEN_KEEPALIVE pgl_fcntl(int __fd, int __cmd, ...) {
 	// dummy 
@@ -480,3 +501,5 @@ int EMSCRIPTEN_KEEPALIVE pgl_poll(struct pollfd fds[], ssize_t nfds, int timeout
     // dummy
 	return nfds;
 }
+
+#endif /* !PGLITE_MULTI */
