@@ -855,3 +855,27 @@ __wrap_find_other_exec(const char *argv0, const char *target,
 	snprintf(retpath, 1024 /* MAXPGPATH */ , "%s", my_exec_path);
 	return 0;
 }
+
+/* ---------- call stack ---------- */
+
+/*
+ * WebAssembly has two stacks. The one in the memory of the process, which
+ * check_stack_depth() measures, only has the variables that need an address.
+ * Calls and all other variables are on the stack of the thread. Browsers
+ * give it about 1 MB, and a recursion that overflows it crashes the process.
+ *
+ * Only the frontend can tell how much is left, and that takes much longer than
+ * check_stack_depth() should: ask now and then. It has to leave room for the
+ * recursion to go on until the next time.
+ */
+#define CALL_STACK_CHECK_INTERVAL 32
+
+bool
+pgl_call_stack_low(void)
+{
+	static unsigned int calls = 0;
+
+	if (++calls % CALL_STACK_CHECK_INTERVAL != 0)
+		return false;
+	return pgl_host_call_stack_low() != 0;
+}

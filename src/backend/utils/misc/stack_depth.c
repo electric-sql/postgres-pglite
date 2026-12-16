@@ -34,6 +34,11 @@ static ssize_t max_stack_depth_bytes = 100 * (ssize_t) 1024;
  */
 static char *stack_base_ptr = NULL;
 
+#ifdef __PGLITE_MULTI__
+/* the calls themselves are on another stack, see pglitec_multi_kernel.c */
+extern bool pgl_call_stack_low(void);
+#endif
+
 
 /*
  * set_stack_base: set up reference point for stack depth checking
@@ -149,7 +154,11 @@ stack_is_too_deep(void)
 		stack_base_ptr != NULL)
 		return true;
 
+#ifdef __PGLITE_MULTI__
+	return pgl_call_stack_low();
+#else
 	return false;
+#endif
 }
 
 

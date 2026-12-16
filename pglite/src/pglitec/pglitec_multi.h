@@ -299,5 +299,7 @@ extern void pgl_host_kill(int slot);
 extern void pgl_host_connect(int conn, const void *addr, int addrlen);
 /* post SIGALRM to the process in ms milliseconds (0: cancel) */
 extern void pgl_host_alarm(int slot, int gen, double ms);
+/* is there little room left on the call stack of this thread? */
+extern int	pgl_host_call_stack_low(void);
 
 #endif							/* PGLITEC_MULTI_H */

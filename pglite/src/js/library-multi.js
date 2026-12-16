@@ -2,7 +2,7 @@
 //
 // The server is a position independent module (see wasm-ld-pie.sh): where
 // its data, stack and functions go are imports. These are placeholders to
-// satisfy the glue; worker.ts gives every process its own values before it
+// satisfy the glue; process.ts gives every process its own values before it
 // instantiates the module.
 addToLibrary({
   __memory_base: "new WebAssembly.Global({value:'i32',mutable:false},0)",
