@@ -43,11 +43,28 @@ OBJS = \
 	tab-complete.o \
 	variables.o
 
+ifeq ($(PORTNAME), emscripten) # __PGLITE__
+# psql blocks while waiting for the server and for user input. ASYNCIFY lets it
+# suspend instead, so that the JS event loop can deliver data in the meantime:
+# poll() suspends out of the box, fd_read is wrapped by the frontend (see
+# packages/psql-websockets), which needs access to the Asyncify object.
+PSQL_LDFLAGS_EX = \
+	-sASYNCIFY \
+	-sASYNCIFY_STACK_SIZE=65536 \
+	-sASYNCIFY_IMPORTS=fd_read \
+	-sEXPORTED_RUNTIME_METHODS=FS,ENV,callMain,Asyncify \
+	-sINCOMING_MODULE_JS_API=instantiateWasm,locateFile,noInitialRun,onAbort,onExit,preRun,print,printErr,stderr,stdin,stdout,thisProgram,websocket
+# libpq is linked statically, so we don't get the encoding functions that
+# libpq.so exports (see USE_PRIVATE_ENCODING_FUNCS in pg_wchar.h). Take them from
+# libpgcommon_shlib, which also duplicates the encoding tables of libpgcommon.
+PSQL_LDFLAGS_EX += -lpgcommon_shlib -Wl,--allow-multiple-definition
+endif
+
 
 all: psql
 
 psql: $(OBJS) | submake-libpq submake-libpgport submake-libpgfeutils
-	$(CC) $(CFLAGS) $(OBJS) $(LDFLAGS) $(LDFLAGS_EX) $(LIBS) -o $@$(X)
+	$(CC) $(CFLAGS) $(OBJS) $(LDFLAGS) $(LDFLAGS_EX) $(LIBS) $(PSQL_LDFLAGS_EX) -o $@$(X)
 
 help.o: sql_help.h
 
@@ -66,6 +83,9 @@ tab-complete.c: gen_tabcomplete.pl tab-complete.in.c
 
 install: all installdirs
 	$(INSTALL_PROGRAM) psql$(X) '$(DESTDIR)$(bindir)/psql$(X)'
+ifeq ($(PORTNAME), emscripten) # __PGLITE__
+	$(INSTALL_PROGRAM) psql.wasm '$(DESTDIR)$(bindir)/psql.wasm'
+endif
 	$(INSTALL_DATA) $(srcdir)/psqlrc.sample '$(DESTDIR)$(datadir)/psqlrc.sample'
 
 installdirs:
@@ -73,9 +93,15 @@ installdirs:
 
 uninstall:
 	rm -f '$(DESTDIR)$(bindir)/psql$(X)' '$(DESTDIR)$(datadir)/psqlrc.sample'
+ifeq ($(PORTNAME), emscripten) # __PGLITE__
+	rm -f '$(DESTDIR)$(bindir)/psql.wasm'
+endif
 
 clean distclean:
 	rm -f psql$(X) $(OBJS) lex.backup
+ifeq ($(PORTNAME), emscripten) # __PGLITE__
+	rm -f psql.wasm
+endif
 	rm -rf tmp_check
 	rm -f sql_help.h sql_help.c psqlscanslash.c tab-complete.c
 
