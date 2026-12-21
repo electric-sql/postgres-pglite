@@ -25,6 +25,9 @@
 #include <sys/time.h>
 #include <setjmp.h>
 #include <string.h>
+#include <stdarg.h>
+#include <fcntl.h>
+#include <poll.h>
 
 #if defined(__EMSCRIPTEN__)
 #include <emscripten/emscripten.h>
@@ -395,9 +398,28 @@ pgl_munmap(void *addr, size_t length) {
 *
 * To exchange data between the backend (Postgres) and frontend (JS part of PGlite),
 * we emulate a socket by overriding the following libc functions.
+*
+* When pgl_use_native_sockets is 0 (default), data is exchanged with the frontend through 
+* the callbacks set with pgl_set_rw_cbs. When it is 1, the socket functions below are 
+* forwarded to the native ones (ex. psql connecting to a remote server).
 */
 
+volatile int pgl_use_native_sockets = 0;
+
+/*
+* Set the above flag. Returns the previous value.
+*/
+int EMSCRIPTEN_KEEPALIVE
+pgl_set_use_native_sockets(int newValue) {
+    int current = pgl_use_native_sockets;
+    pgl_use_native_sockets = newValue;
+    return current;
+}
+
 int pgl_socket(int domain, int type, int protocol) {
+    if (pgl_use_native_sockets) {
+        return socket(domain, type, protocol);
+    }
     return 10;
 }
 
@@ -424,12 +446,30 @@ pgl_set_rw_cbs(pgl_read_t read_cb, pgl_write_t write_cb) {
 }
 
 int EMSCRIPTEN_KEEPALIVE pgl_fcntl(int __fd, int __cmd, ...) {
+	if (pgl_use_native_sockets) {
+		va_list ap;
+		va_start(ap, __cmd);
+		void *arg = va_arg(ap, void *);
+		va_end(ap);
+		return fcntl(__fd, __cmd, arg);
+	}
 	// dummy 
 	return 0;
 }
 
 int EMSCRIPTEN_KEEPALIVE pgl_setsockopt(int __fd, int __level, int __optname,
 	const void *__optval, socklen_t __optlen) {
+	if (pgl_use_native_sockets) {
+		int ret = setsockopt(__fd, __level, __optname, __optval, __optlen);
+#if defined(__EMSCRIPTEN__)
+		// emscripten does not support socket options like TCP_NODELAY. libpq treats 
+		// this as a fatal error, but they are irrelevant for the underlying WebSocket.
+		if (ret == -1 && errno == ENOPROTOOPT) {
+			return 0;
+		}
+#endif
+		return ret;
+	}
 	// dummy 
 	return 0;
 }
@@ -437,12 +477,18 @@ int EMSCRIPTEN_KEEPALIVE pgl_setsockopt(int __fd, int __level, int __optname,
 int EMSCRIPTEN_KEEPALIVE pgl_getsockopt(int __fd, int __level, int __optname,
 	void *__restrict __optval,
 	socklen_t *__restrict __optlen) {
+	if (pgl_use_native_sockets) {
+		return getsockopt(__fd, __level, __optname, __optval, __optlen);
+	}
 	// dummy 
 	return 0;
 }
 
 int EMSCRIPTEN_KEEPALIVE pgl_getsockname(int __fd, struct sockaddr * __addr,
 	socklen_t *__restrict __len) {
+	if (pgl_use_native_sockets) {
+		return getsockname(__fd, __addr, __len);
+	}
 	// dummy 
 	return 0;
 }
@@ -452,6 +498,9 @@ int EMSCRIPTEN_KEEPALIVE pgl_getsockname(int __fd, struct sockaddr * __addr,
 */
 
 ssize_t EMSCRIPTEN_KEEPALIVE pgl_recv(int __fd, void *__buf, size_t __n, int __flags) {
+	if (pgl_use_native_sockets) {
+		return recv(__fd, __buf, __n, __flags);
+	}
 	ssize_t got = pgl_read(__buf, __n);
 	return got;
 }
@@ -461,22 +510,25 @@ ssize_t EMSCRIPTEN_KEEPALIVE pgl_recv(int __fd, void *__buf, size_t __n, int __f
 */
 
 ssize_t EMSCRIPTEN_KEEPALIVE pgl_send(int __fd, const void *__buf, size_t __n, int __flags) {
+	if (pgl_use_native_sockets) {
+		return send(__fd, __buf, __n, __flags);
+	}
 	ssize_t wrote = pgl_write(__buf, __n);
 	return wrote;
 }
 
 int EMSCRIPTEN_KEEPALIVE pgl_connect(int socket, const struct sockaddr *address, socklen_t address_len) {
+	if (pgl_use_native_sockets) {
+		return connect(socket, address, address_len);
+	}
 	// dummy
 	return 0;
 }
 
-struct pollfd {
-    int   fd;         /* file descriptor */
-    short events;     /* requested events */
-	short revents;    /* returned events */
-};
-
 int EMSCRIPTEN_KEEPALIVE pgl_poll(struct pollfd fds[], ssize_t nfds, int timeout) {
+    if (pgl_use_native_sockets) {
+        return poll(fds, nfds, timeout);
+    }
     // dummy
 	return nfds;
 }
