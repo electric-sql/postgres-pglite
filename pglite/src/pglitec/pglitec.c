@@ -421,6 +421,9 @@ pgl_munmap(void *addr, size_t length) {
 * forwarded to the native ones (ex. psql connecting to a remote server).
 */
 
+/* (the multi-process build has real sockets: see pglitec_multi_io.c) */
+#ifndef PGLITE_MULTI
+
 volatile int pgl_use_native_sockets = 0;
 
 /*
@@ -439,6 +442,8 @@ int pgl_socket(int domain, int type, int protocol) {
     }
     return 10;
 }
+
+#endif /* !PGLITE_MULTI */
 
 /* 
 * read FROM JS
