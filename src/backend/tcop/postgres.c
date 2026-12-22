@@ -5032,9 +5032,11 @@ PostgresMain(const char *dbname, const char *username)
 #endif	
 
 	/* these must be volatile to ensure state is preserved across longjmp: */
+#ifndef __PGLITE__
 	volatile bool send_ready_for_query = true;
 	volatile bool idle_in_transaction_timeout_enabled = false;
 	volatile bool idle_session_timeout_enabled = false;
+#endif
 
 	Assert(dbname != NULL);
 	Assert(username != NULL);

@@ -11,7 +11,12 @@ OBJS = \
 PGFILEDESC = "postgres_fdw - foreign data wrapper for PostgreSQL"
 
 PG_CPPFLAGS = -I$(libpq_srcdir)
+ifdef PGLITE_MULTI
+# see src/backend/replication/libpqwalreceiver/Makefile
+SHLIB_LINK_INTERNAL = $(libpq_pgport_shlib)
+else
 SHLIB_LINK_INTERNAL = $(libpq)
+endif
 
 EXTENSION = postgres_fdw
 DATA = postgres_fdw--1.0.sql postgres_fdw--1.0--1.1.sql postgres_fdw--1.1--1.2.sql postgres_fdw--1.2--1.3.sql

@@ -56,6 +56,9 @@
 #include "utils/memutils.h"
 
 #ifdef EXEC_BACKEND
+#ifdef __PGLITE__
+extern pid_t pgl_spawn(const char *path, char *const argv[]);
+#endif
 #include "nodes/queryjumble.h"
 #include "portability/instr_time.h"
 #include "storage/pg_shmem.h"
@@ -363,6 +366,15 @@ internal_forkexec(BackendType child_kind, int child_slot,
 	/* Insert temp file name after --forkchild argument */
 	argv[2] = tmpfilename;
 	argv[3] = NULL;
+
+#ifdef __PGLITE__
+	/*
+	 * There is no fork(): a child is a new instance of this module, started
+	 * in a worker of its own with these arguments (see pglitec_multi_kernel.c).
+	 */
+	fflush(NULL);
+	return pgl_spawn(postgres_exec_path, argv);
+#endif
 
 	/* Fire off execv in child */
 	if ((pid = fork_process()) == 0)
@@ -889,7 +901,16 @@ read_backend_variables(char *id, void **startup_data, size_t *startup_data_len)
 		exit(1);
 	}
 
+#ifdef __PGLITE__
+	/*
+	 * The file holds SizeOfBackendParameters() bytes. That is less than
+	 * sizeof(param) where the struct has padding at its end, which it has on
+	 * wasm32 (size_t of 4 bytes in a struct aligned on 8).
+	 */
+	if (fread(&param, SizeOfBackendParameters(0), 1, fp) != 1)
+#else
 	if (fread(&param, sizeof(param), 1, fp) != 1)
+#endif
 	{
 		write_stderr("could not read from backend variables file \"%s\": %m\n", id);
 		exit(1);

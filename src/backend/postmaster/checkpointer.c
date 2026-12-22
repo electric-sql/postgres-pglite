@@ -1072,7 +1072,7 @@ RequestCheckpoint(int flags)
 	int			old_failed,
 				old_started;
 
-#ifndef __PGLITE__
+#if !defined(__PGLITE__) || defined(__PGLITE_MULTI__)
 	/*
 	 * If in a standalone backend, just do it ourselves.
 	 */
