@@ -232,6 +232,11 @@ WORKDIR /install/libs/lib
 RUN ln -s libuuid.a libossp-uuid.a # contrib extensions use -lossp-uuid
 RUN ${LLVM_NM} /install/libs/lib/libossp-uuid.a | awk '$2 ~ /^[TDB]$/ {print $3}' | sed '/^$/d' | sort -u > /install/exports/libossp-uuid.exports
 
+# for pgrouting - only the (header-only) Boost Graph Library is needed, so we just install the headers
+WORKDIR /src
+RUN curl -L https://archives.boost.io/release/1.86.0/source/boost_1_86_0.tar.bz2 | tar -xj
+RUN cp -r /src/boost_1_86_0/boost /install/libs/include/
+
 ARG TARGETARCH
 FROM emscripten/emsdk:${EMSDK_VER} AS base-amd64
 FROM emscripten/emsdk:${EMSDK_VER}-arm64 AS base-arm64
