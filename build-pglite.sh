@@ -196,7 +196,11 @@ emmake make PORTNAME=emscripten -C src/backend/ install-pglite || { echo 'emmake
 
 # Step 7: the glue of a -pthread build ends with code that starts it by itself in the worker of a pthread.
 # There is none here, and the top-level await in it is in the way of bundlers (es2020, cjs).
+# For the same reason, the worker of a pthread is not to be found as new URL("$f.js", import.meta.url):
+# bundlers take that for a file to bundle as a worker, and fail when it is not where they look for it.
 for f in pglite initdb pg_dump psql; do
     sed -E -i '/^var isPthread/,$d; s/(export default Module;).*/\1/' $INSTALL_FOLDER/bin/$f.js || exit 71
     grep -q 'export default Module;$' $INSTALL_FOLDER/bin/$f.js || { echo "error: unexpected end of $f.js" ; exit 71; }
+    sed -E -i "s/new Worker\(new URL\([\"']$f\.js[\"'], ?import\.meta\.url\)/new Worker(_scriptName/" $INSTALL_FOLDER/bin/$f.js || exit 72
+    ! grep -q 'new Worker(new URL(' $INSTALL_FOLDER/bin/$f.js || { echo "error: $f.js still names its worker script" ; exit 72; }
 done
