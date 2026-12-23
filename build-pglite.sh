@@ -10,7 +10,8 @@ emcc --clear-cache
 INSTALL_FOLDER=${INSTALL_FOLDER:-"/pglite"}
 
 # build with optimizations by default aka release
-PGLITE_CFLAGS="-m32 -fpic -sSUPPORT_LONGJMP=emscripten -Wno-declaration-after-statement -Wno-macro-redefined -Wno-unused-function -Wno-missing-prototypes -Wno-incompatible-pointer-types"
+# -pthread: PGlite is built with support for a shared WebAssembly.Memory. No pthread is ever created.
+PGLITE_CFLAGS="-pthread -m32 -fpic -sSUPPORT_LONGJMP=emscripten -Wno-declaration-after-statement -Wno-macro-redefined -Wno-unused-function -Wno-missing-prototypes -Wno-incompatible-pointer-types"
 if [ "$DEBUG" = true ]
 then
     echo "pglite: building debug version."
@@ -65,8 +66,8 @@ else
     echo "$CONFIG_STATUS exists and is newer than $REF_FILE. ./configure will NOT be run."
 fi
 
-PGLITE_LDFLAGS="-sUSE_PTHREADS=0 -sFAKE_DYLIBS=1 -sENVIRONMENT=node,web,worker"
-PGLITE_LDFLAGS_SL="-shared -sSIDE_MODULE=1 -Wno-unused-function -sFAKE_DYLIBS=1 -sENVIRONMENT=node,web,worker"
+PGLITE_LDFLAGS="-pthread -sFAKE_DYLIBS=1 -sENVIRONMENT=node,web,worker"
+PGLITE_LDFLAGS_SL="-shared -sSIDE_MODULE=1 -pthread -Wno-unused-function -sFAKE_DYLIBS=1 -sENVIRONMENT=node,web,worker"
 INCOMING_MODULE_JS_API=wasmMemory,arguments,locateFile,onAbort,onRuntimeInitialized,noExitRuntime,noInitialRun,preInit,preRun,postRun,print,printErr,getPreloadedPackage,instantiateWasm,stdin,stdout,thisProgram
 
 # we define here "all" emscripten flags in order to allow native builds (like libpglite)
@@ -78,7 +79,7 @@ PGLITE_LDFLAGS_EX="\
 -sSUPPORT_LONGJMP=emscripten \
 -sENVIRONMENT=node,web,worker \
 -sFORCE_FILESYSTEM=1 \
--sUSE_PTHREADS=0 \
+-pthread \
 -sEXIT_RUNTIME=1 \
 -sFAKE_DYLIBS=1 \
 -sDEFAULT_TO_CXX \
@@ -190,3 +191,10 @@ $PGPRELOAD \
 # Building pglite itself needs to be the last step because of the PRELOAD_FILES parameter (a list of files and folders) need to be available.
 POSTGRES_PGLITE_FLAGS="$PGLITE_CFLAGS $POSTGRES_PGLITE_FLAGS" emmake make PORTNAME=emscripten -C src/backend/ -j pglite || { echo 'emmake make OPTFLAGS="" PORTNAME=emscripten -j -C pglite' ; exit 61; }
 emmake make PORTNAME=emscripten -C src/backend/ install-pglite || { echo 'emmake make PORTNAME=emscripten -C src/backend/ install-pglite' ; exit 62; }
+
+# Step 7: the glue of a -pthread build ends with code that starts it by itself in the worker of a pthread.
+# There is none here, and the top-level await in it is in the way of bundlers (es2020, cjs).
+for f in pglite initdb pg_dump psql; do
+    sed -E -i '/^var isPthread/,$d; s/(export default Module;).*/\1/' $INSTALL_FOLDER/bin/$f.js || exit 71
+    grep -q 'export default Module;$' $INSTALL_FOLDER/bin/$f.js || { echo "error: unexpected end of $f.js" ; exit 71; }
+done
