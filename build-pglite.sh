@@ -10,7 +10,9 @@ emcc --clear-cache
 INSTALL_FOLDER=${INSTALL_FOLDER:-"/pglite"}
 
 # build with optimizations by default aka release
-PGLITE_CFLAGS="-m32 -fpic -sSUPPORT_LONGJMP=emscripten -Wno-declaration-after-statement -Wno-macro-redefined -Wno-unused-function -Wno-missing-prototypes -Wno-incompatible-pointer-types"
+# -pthread: PGlite is built with support for a shared WebAssembly.Memory. No pthread is ever created.
+# At run time, pglite/scripts/wasmMemory.js adapts it to the memory it is given, shared or plain.
+PGLITE_CFLAGS="-pthread -m32 -fpic -sSUPPORT_LONGJMP=emscripten -Wno-declaration-after-statement -Wno-macro-redefined -Wno-unused-function -Wno-missing-prototypes -Wno-incompatible-pointer-types"
 if [ "$DEBUG" = true ]
 then
     echo "pglite: building debug version."
@@ -65,9 +67,9 @@ else
     echo "$CONFIG_STATUS exists and is newer than $REF_FILE. ./configure will NOT be run."
 fi
 
-PGLITE_LDFLAGS="-sUSE_PTHREADS=0 -sFAKE_DYLIBS=1 -sENVIRONMENT=node,web,worker"
-PGLITE_LDFLAGS_SL="-shared -sSIDE_MODULE=1 -Wno-unused-function -sFAKE_DYLIBS=1 -sENVIRONMENT=node,web,worker"
-INCOMING_MODULE_JS_API=wasmMemory,arguments,locateFile,onAbort,onRuntimeInitialized,noExitRuntime,noInitialRun,preInit,preRun,postRun,print,printErr,getPreloadedPackage,instantiateWasm,stdin,stdout,thisProgram
+PGLITE_LDFLAGS="-pthread -sFAKE_DYLIBS=1 -sENVIRONMENT=node,web,worker"
+PGLITE_LDFLAGS_SL="-shared -sSIDE_MODULE=1 -pthread -Wno-unused-function -sFAKE_DYLIBS=1 -sENVIRONMENT=node,web,worker"
+INCOMING_MODULE_JS_API=onExit,wasmMemory,arguments,locateFile,onAbort,onRuntimeInitialized,noExitRuntime,noInitialRun,preInit,preRun,postRun,print,printErr,getPreloadedPackage,instantiateWasm,stdin,stdout,thisProgram
 
 # we define here "all" emscripten flags in order to allow native builds (like libpglite)
 EXPORTED_RUNTIME_METHODS="MEMFS,FS,PROXYFS,addFunction,removeFunction,callMain,ENV,UTF8ToString,stringToNewUTF8,stringToUTF8OnStack,stackSave,stackRestore,HEAPU8"
@@ -78,7 +80,7 @@ PGLITE_LDFLAGS_EX="\
 -sSUPPORT_LONGJMP=emscripten \
 -sENVIRONMENT=node,web,worker \
 -sFORCE_FILESYSTEM=1 \
--sUSE_PTHREADS=0 \
+-pthread \
 -sEXIT_RUNTIME=1 \
 -sFAKE_DYLIBS=1 \
 -sDEFAULT_TO_CXX \
@@ -90,6 +92,7 @@ PGLITE_LDFLAGS_EX="\
 -sEXPORTED_FUNCTIONS=_main,_fgets,_fputs,_pclose,_fopen,_fclose,_fflush,___errno_location,_strerror \
 $(pwd)/pglite/src/pglitec/pglitec.o \
 -lproxyfs.js \
+--pre-js $(pwd)/pglite/scripts/wasmMemory.js \
 --post-js $(pwd)/pglite/scripts/doNotSetExitCode.js"
 
 # --with-blocksize=16 
@@ -190,3 +193,14 @@ $PGPRELOAD \
 # Building pglite itself needs to be the last step because of the PRELOAD_FILES parameter (a list of files and folders) need to be available.
 POSTGRES_PGLITE_FLAGS="$PGLITE_CFLAGS $POSTGRES_PGLITE_FLAGS" emmake make PORTNAME=emscripten -C src/backend/ -j pglite || { echo 'emmake make OPTFLAGS="" PORTNAME=emscripten -j -C pglite' ; exit 61; }
 emmake make PORTNAME=emscripten -C src/backend/ install-pglite || { echo 'emmake make PORTNAME=emscripten -C src/backend/ install-pglite' ; exit 62; }
+
+# Step 7: the glue of a -pthread build ends with code that starts it by itself in the worker of a pthread.
+# There is none here, and the top-level await in it is in the way of bundlers (es2020, cjs).
+# For the same reason, the worker of a pthread is not to be found as new URL("$f.js", import.meta.url):
+# bundlers take that for a file to bundle as a worker, and fail when it is not where they look for it.
+for f in pglite initdb pg_dump psql; do
+    sed -E -i '/^var isPthread/,$d; s/(export default Module;).*/\1/' $INSTALL_FOLDER/bin/$f.js || exit 71
+    grep -q 'export default Module;$' $INSTALL_FOLDER/bin/$f.js || { echo "error: unexpected end of $f.js" ; exit 71; }
+    sed -E -i "s/new Worker\(new URL\([\"']$f\.js[\"'], ?import\.meta\.url\)/new Worker(_scriptName/" $INSTALL_FOLDER/bin/$f.js || exit 72
+    ! grep -q 'new Worker(new URL(' $INSTALL_FOLDER/bin/$f.js || { echo "error: $f.js still names its worker script" ; exit 72; }
+done

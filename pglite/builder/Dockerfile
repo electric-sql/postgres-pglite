@@ -22,11 +22,11 @@ WORKDIR /install/libs
 WORKDIR /src
 
 # ENV EMCC_COMMON_FLAGS="-fPIC -sWASM_BIGINT -sMIN_SAFARI_VERSION=150000 -O2 -m32 -D_FILE_OFFSET_BITS=64 -sSUPPORT_LONGJMP=emscripten -mno-bulk-memory -mnontrapping-fptoint -mno-reference-types -mno-sign-ext -mno-extended-const -mno-atomics -mno-tail-call -mno-multivalue -mno-relaxed-simd -mno-simd128 -mno-multimemory -mno-exception-handling -Wno-unused-command-line-argument -Wno-unreachable-code-fallthrough -Wno-unused-function -Wno-invalid-noreturn -Wno-declaration-after-statement -Wno-invalid-noreturn"
-ENV EMCC_COMMON_FLAGS="-O2 -fPIC -sWASM_BIGINT"
+ENV EMCC_COMMON_FLAGS="-O2 -fPIC -pthread"
 
 WORKDIR /src
-RUN curl -L https://www.zlib.net/zlib-1.3.2.tar.gz | tar -xz
-WORKDIR /src/zlib-1.3.2
+RUN curl -L https://www.zlib.net/zlib-1.4.tar.gz | tar -xz
+WORKDIR /src/zlib-1.4
 RUN CFLAGS="${EMCC_COMMON_FLAGS}" CXXFLAGS="${EMCC_COMMON_FLAGS}" emconfigure ./configure --static --prefix=/install/libs
 RUN emmake make -j && emmake make install
 RUN ${LLVM_NM} /install/libs/lib/libz.a | awk '$2 ~ /^[TDB]$/ {print $3}' | sed '/^$/d' | sort -u > /install/exports/libz.exports
@@ -99,6 +99,8 @@ RUN emcmake cmake \
 -DCMAKE_BUILD_TYPE=Release \
 -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
 -DCMAKE_INSTALL_PREFIX=/install/libs \
+-DCMAKE_C_FLAGS="${EMCC_COMMON_FLAGS}" \
+-DCMAKE_CXX_FLAGS="${EMCC_COMMON_FLAGS}" \
 -DENABLE_THREADING=OFF -DBUILD_SHARED_LIBS=OFF -DDISABLE_EXTRA_LIBS=ON -DBUILD_APPS=OFF -DBUILD_TESTING=OFF ..
 RUN cmake --build . -j && cmake --build . --target install
 RUN ${LLVM_NM} /install/libs/lib/libjson-c.a | awk '$2 ~ /^[TDB]$/ {print $3}' | sed '/^$/d' | sort -u > /install/exports/libjson-c.exports
@@ -110,6 +112,8 @@ RUN emcmake cmake \
 -DCMAKE_BUILD_TYPE=Release \
 -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
 -DCMAKE_INSTALL_PREFIX=/install/libs \
+-DCMAKE_C_FLAGS="${EMCC_COMMON_FLAGS}" \
+-DCMAKE_CXX_FLAGS="${EMCC_COMMON_FLAGS}" \
 -DLIBDEFLATE_BUILD_SHARED_LIB=OFF -DLIBDEFLATE_BUILD_TESTS=OFF ..
 RUN cmake --build . -j && cmake --build . --target install
 RUN ${LLVM_NM} /install/libs/lib/libdeflate.a | awk '$2 ~ /^[TDB]$/ {print $3}' | sed '/^$/d' | sort -u > /install/exports/libdeflate.exports
@@ -120,7 +124,7 @@ RUN curl -L https://gitlab.com/libtiff/libtiff/-/archive/v4.7.1/libtiff-v4.7.1.t
 WORKDIR /src/libtiff-v4.7.1
 RUN ./autogen.sh
 # we're disabling jpeg here but gdal uses jpeg (internal build if not specified - so it would make sense to enable it here as well)
-RUN emconfigure ./configure \
+RUN CFLAGS="${EMCC_COMMON_FLAGS}" CXXFLAGS="${EMCC_COMMON_FLAGS}" emconfigure ./configure \
 --with-pic --disable-webp --disable-zstd --disable-lzma --disable-jbig --disable-old-jpeg \
 --disable-jpeg --disable-pixarlog --disable-mdi --disable-opengl --disable-win32-io \
 --with-zlib-include-dir=/install/libs/include --with-zlib-lib-dir=/install/libs/lib \
@@ -134,7 +138,7 @@ RUN wget https://www.sqlite.org/2025/sqlite-src-3500400.zip
 RUN unzip sqlite-src-3500400.zip
 # RUN unzip sqlite-src-3500400.zip
 WORKDIR /src/sqlite-src-3500400
-RUN emconfigure ./configure --disable-shared --disable-threadsafe --prefix=/install/libs --with-emsdk
+RUN CFLAGS="${EMCC_COMMON_FLAGS}" emconfigure ./configure --disable-shared --disable-threadsafe --prefix=/install/libs --with-emsdk
 RUN emmake make -j && emmake make install 
 # we need a sqlite3 executable for the system on which we're building (needed by https://proj.org/en/stable/install.html#build-requirements)
 RUN emmake make clean && ./configure --disable-shared && make -j && cp sqlite3 /tmp/sqlite3
@@ -148,6 +152,8 @@ RUN emcmake cmake \
 -DCMAKE_BUILD_TYPE=Release \
 -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
 -DCMAKE_INSTALL_PREFIX:PATH=/install/libs \
+-DCMAKE_C_FLAGS="${EMCC_COMMON_FLAGS}" \
+-DCMAKE_CXX_FLAGS="${EMCC_COMMON_FLAGS}" \
 -DEMBED_RESOURCE_FILES=OFF \
 -DBUILD_SHARED_LIBS=OFF \
 -DSQLite3_INCLUDE_DIR=/install/libs/include/ -DSQLite3_LIBRARY=/install/libs/lib/libsqlite3.a -DEXE_SQLITE3=/tmp/sqlite3 \
@@ -164,6 +170,8 @@ RUN emcmake cmake \
 -DCMAKE_BUILD_TYPE=Release \
 -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
 -DCMAKE_INSTALL_PREFIX=/install/libs \
+-DCMAKE_C_FLAGS="${EMCC_COMMON_FLAGS}" \
+-DCMAKE_CXX_FLAGS="${EMCC_COMMON_FLAGS}" \
 -DBUILD_TESTING=OFF -DBUILD_SHARED_LIBS=OFF -DBUILD_GEOSOP=OFF ..
 RUN emmake make -j && emmake make install
 RUN ${LLVM_NM} /install/libs/lib/libgeos.a | awk '$2 ~ /^[TDB]$/ {print $3}' | sed '/^$/d' | sort -u > /install/exports/libgeos.exports
@@ -174,8 +182,8 @@ RUN tar -xvf gdal-3.11.4.tar.gz
 WORKDIR /src/gdal-3.11.4/build
 # Docs: https://gdal.org/en/stable/development/building_from_source.html
 RUN emcmake cmake \
--DCMAKE_C_FLAGS="-fPIC" \
--DCMAKE_CXX_FLAGS="-fPIC" \
+-DCMAKE_C_FLAGS="${EMCC_COMMON_FLAGS}" \
+-DCMAKE_CXX_FLAGS="${EMCC_COMMON_FLAGS}" \
 -DCMAKE_BUILD_TYPE=Release \
 -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
 -DCMAKE_INSTALL_PREFIX=/install/libs \
@@ -190,6 +198,7 @@ RUN emcmake cmake \
 -DBUILD_SHARED_LIBS=OFF -DBUILD_APPS=OFF -DGDAL_BUILD_OPTIONAL_DRIVERS=OFF -DOGR_BUILD_OPTIONAL_DRIVERS=OFF \
 -DGDAL_USE_HDFS=OFF \
 -DACCEPT_MISSING_SQLITE3_MUTEX_ALLOC:BOOL=ON \
+-D_ICONV_SECOND_ARGUMENT_IS_NOT_CONST=ON \
 ..
 RUN cmake --build . -j && cmake --build . --target install
 RUN ${LLVM_NM} /install/libs/lib/libgdal.a | awk '$2 ~ /^[TDB]$/ {print $3}' | sed '/^$/d' | sort -u > /install/exports/libgdal.exports
@@ -201,7 +210,7 @@ WORKDIR /src
 RUN wget https://github.com/lz4/lz4/archive/refs/tags/v1.11.1.tar.gz
 RUN tar xvf v1.11.1.tar.gz
 WORKDIR /src/lz4-1.11.1/
-RUN emmake make -j
+RUN emmake make CFLAGS="${EMCC_COMMON_FLAGS}" CXXFLAGS="${EMCC_COMMON_FLAGS}" -j
 RUN emmake make install prefix=/install/libs
 
 WORKDIR /src
