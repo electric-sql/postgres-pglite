@@ -11,6 +11,7 @@ INSTALL_FOLDER=${INSTALL_FOLDER:-"/pglite"}
 
 # build with optimizations by default aka release
 # -pthread: PGlite is built with support for a shared WebAssembly.Memory. No pthread is ever created.
+# At run time, pglite/scripts/wasmMemory.js adapts it to the memory it is given, shared or plain.
 PGLITE_CFLAGS="-pthread -m32 -fpic -sSUPPORT_LONGJMP=emscripten -Wno-declaration-after-statement -Wno-macro-redefined -Wno-unused-function -Wno-missing-prototypes -Wno-incompatible-pointer-types"
 if [ "$DEBUG" = true ]
 then
@@ -91,6 +92,7 @@ PGLITE_LDFLAGS_EX="\
 -sEXPORTED_FUNCTIONS=_main,_fgets,_fputs,_pclose,_fopen,_fclose,_fflush,___errno_location,_strerror \
 $(pwd)/pglite/src/pglitec/pglitec.o \
 -lproxyfs.js \
+--pre-js $(pwd)/pglite/scripts/wasmMemory.js \
 --post-js $(pwd)/pglite/scripts/doNotSetExitCode.js"
 
 # --with-blocksize=16 
