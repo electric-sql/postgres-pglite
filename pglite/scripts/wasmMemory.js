@@ -1,8 +1,8 @@
 // PGlite is linked with -pthread, so that it can run in a shared WebAssembly.Memory.
-// It never creates a thread, which lets it run in a plain memory just as well:
-// the memory it is given (Module.wasmMemory) decides, here, before the runtime starts.
+// It never creates a thread, which lets it run in a plain memory just as well.
+// Module.sharedMemory tells which kind Module.wasmMemory is: a plain one, unless it is set.
 Module['preRun'] = [() => {
-  var sharedMemory = !(wasmMemory.buffer instanceof ArrayBuffer);
+  var sharedMemory = !!Module['sharedMemory'];
 
   if (!sharedMemory) {
     // Nothing can wait on a plain memory, and there is no other thread to wait for.
