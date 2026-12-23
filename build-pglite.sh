@@ -69,7 +69,7 @@ fi
 
 PGLITE_LDFLAGS="-pthread -sFAKE_DYLIBS=1 -sENVIRONMENT=node,web,worker"
 PGLITE_LDFLAGS_SL="-shared -sSIDE_MODULE=1 -pthread -Wno-unused-function -sFAKE_DYLIBS=1 -sENVIRONMENT=node,web,worker"
-INCOMING_MODULE_JS_API=wasmMemory,arguments,locateFile,onAbort,onRuntimeInitialized,noExitRuntime,noInitialRun,preInit,preRun,postRun,print,printErr,getPreloadedPackage,instantiateWasm,stdin,stdout,thisProgram
+INCOMING_MODULE_JS_API=onExit,wasmMemory,arguments,locateFile,onAbort,onRuntimeInitialized,noExitRuntime,noInitialRun,preInit,preRun,postRun,print,printErr,getPreloadedPackage,instantiateWasm,stdin,stdout,thisProgram
 
 # we define here "all" emscripten flags in order to allow native builds (like libpglite)
 EXPORTED_RUNTIME_METHODS="MEMFS,FS,PROXYFS,addFunction,removeFunction,callMain,ENV,UTF8ToString,stringToNewUTF8,stringToUTF8OnStack,stackSave,stackRestore,HEAPU8"
